@@ -167,6 +167,7 @@ export default function (pi: ExtensionAPI) {
   let config: FeishuConfig = loadConfig();
   let ctxRef: ExtensionContext | null = null;
   let conversationManager: ConversationManager;
+  let feishuStarted = false;
 
   /** 每个 chatKey 的聊天状态 */
   const chatStates: Map<string, ChatState> = new Map();
@@ -240,8 +241,11 @@ export default function (pi: ExtensionAPI) {
 
   // ─── 启动飞书客户端 ──────────────────────────────────
 
-  async function startFeishuClient(): Promise<void> {
+  async function startFeishuClient(forceRestart?: boolean): Promise<void> {
     if (client) {
+      if (client.getStatus() === "connected" && !forceRestart) {
+        return; // 已连接，无需重启
+      }
       client.disconnect();
       client = null;
     }
@@ -371,7 +375,12 @@ export default function (pi: ExtensionAPI) {
       toolEntries: [],
     });
 
-    await client!.startTyping(item.chatId, item.msgId);
+    if (!client) {
+      console.warn("[Feishu] dequeueAndProcess: client is null, skipping");
+      queue.processing = false;
+      return;
+    }
+    await client.startTyping(item.chatId, item.msgId);
 
     // 通过 ConversationManager 发送到对应的 session
     const meta: FeishuSessionMeta = {
@@ -382,7 +391,10 @@ export default function (pi: ExtensionAPI) {
       senderOpenId: item.senderOpenId,
     };
     const fullContent = item.text + (resourceDescription ? "\n" + resourceDescription : "");
-    conversationManager.prompt(chatKey, fullContent, meta);
+    // await 确保错误被捕获，不变成 unhandled rejection
+    conversationManager.prompt(chatKey, fullContent, meta).catch((err: any) => {
+      console.warn("[Feishu] prompt error:", err);
+    });
   }
 
   // ─── 斜杠命令处理 ──────────────────────────────────────
@@ -1201,14 +1213,17 @@ export default function (pi: ExtensionAPI) {
 
   pi.on("session_start", async (_event, ctx) => {
     ctxRef = ctx;
-    conversationManager = new ConversationManager(process.cwd(), config.sessionMapPath);
-    updateStatus(ctx, "disconnected");
+    if (!feishuStarted) {
+      feishuStarted = true;
+      conversationManager = new ConversationManager(process.cwd(), config.sessionMapPath);
+      updateStatus(ctx, "disconnected");
 
-    try {
-      await startFeishuClient();
-    } catch (err) {
-      if (ctx.hasUI) {
-        ctx.ui.notify(`飞书连接失败: ${err}`, "error");
+      try {
+        await startFeishuClient();
+      } catch (err) {
+        if (ctx.hasUI) {
+          ctx.ui.notify(`飞书连接失败: ${err}`, "error");
+        }
       }
     }
 
@@ -1216,10 +1231,9 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.on("session_shutdown", async () => {
-    if (client) {
-      client.disconnect();
-      client = null;
-    }
+    // 注意：不 disconnect client！session 结束不等于飞书 bot 需要下线
+    // disconnect 会导致下一个 session_start 重新连接，期间消息会丢失
+    // FeishuClient 独立于 Pi session 生命周期运行
     chatStates.clear();
     chatQueues.clear();
   });
@@ -1268,39 +1282,49 @@ export default function (pi: ExtensionAPI) {
   let currentStatusText: string = "";
 
   function updateStatus(ctx: ExtensionContext | null, status: string): void {
-    if (!ctx?.hasUI) return;
-    if (statusTimer) {
-      clearTimeout(statusTimer);
-      statusTimer = null;
+    try {
+      if (!ctx?.hasUI) return;
+      if (statusTimer) {
+        clearTimeout(statusTimer);
+        statusTimer = null;
+      }
+      const statusMap: Record<string, string> = {
+        connecting: "飞书: 连接中",
+        connected: "飞书: 已连接",
+        disconnected: "飞书: 未连接",
+        error: "飞书: 错误",
+      };
+      const text = statusMap[status] ?? `飞书: ${status}`;
+      if (currentStatusText === text) return;
+      currentStatusText = text;
+      ctx.ui.setStatus("feishu", text);
+    } catch {
+      // ctx may be stale after session reload; ignore
     }
-    const statusMap: Record<string, string> = {
-      connecting: "飞书: 连接中",
-      connected: "飞书: 已连接",
-      disconnected: "飞书: 未连接",
-      error: "飞书: 错误",
-    };
-    const text = statusMap[status] ?? `飞书: ${status}`;
-    if (currentStatusText === text) return;
-    currentStatusText = text;
-    ctx.ui.setStatus("feishu", text);
   }
 
   function flashStatus(message: string): void {
-    if (!ctxRef?.hasUI) return;
-    if (statusTimer) clearTimeout(statusTimer);
-    if (currentStatusText === message) return;
-    currentStatusText = message;
-    ctxRef.ui.setStatus("feishu", message);
-    statusTimer = setTimeout(() => {
-      statusTimer = null;
-      if (client && client.getStatus() === "connected") {
-        const text = "飞书: 已连接";
-        if (currentStatusText !== text) {
-          currentStatusText = text;
-          ctxRef?.ui.setStatus("feishu", text);
-        }
-      }
-    }, 3000);
+    try {
+      if (!ctxRef?.hasUI) return;
+      if (statusTimer) clearTimeout(statusTimer);
+      if (currentStatusText === message) return;
+      currentStatusText = message;
+      ctxRef.ui.setStatus("feishu", message);
+      statusTimer = setTimeout(() => {
+        statusTimer = null;
+        try {
+          if (client && client.getStatus() === "connected") {
+            const text = "飞书: 已连接";
+            if (currentStatusText !== text) {
+              currentStatusText = text;
+              ctxRef?.ui.setStatus("feishu", text);
+            }
+          }
+        } catch {}
+      }, 3000);
+    } catch {
+      // ctx may be stale after session reload; ignore
+    }
   }
 
   function chunkText(text: string, maxLen: number): string[] {

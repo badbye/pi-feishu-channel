@@ -8,7 +8,14 @@
 import { readFileSync, writeFileSync, existsSync, mkdirSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { homedir } from "node:os";
-import { createAgentSession, SessionManager } from "@earendil-works/pi-coding-agent";
+import {
+  AuthStorage,
+  createAgentSession,
+  DefaultResourceLoader,
+  getAgentDir,
+  ModelRegistry,
+  SessionManager,
+} from "@earendil-works/pi-coding-agent";
 
 // ─── 日志 ─────────────────────────────────────────────
 
@@ -97,8 +104,12 @@ export class ConversationManager {
       return;
     }
 
-    // 发送消息
-    session.prompt(text);
+    // 发送消息（await 确保异常能被捕获，不变成 unhandled rejection）
+    try {
+      await session.prompt(text);
+    } catch (err) {
+      _warn(`session.prompt failed for ${chatKey}: ${err}`);
+    }
   }
 
   /** 获取当前活跃的 chatKey */
@@ -204,10 +215,21 @@ export class ConversationManager {
         sessionManager = SessionManager.create(this.cwd);
       }
 
+      const authStorage = AuthStorage.create();
+      const modelRegistry = ModelRegistry.create(authStorage);
+      const loader = new DefaultResourceLoader({ cwd: this.cwd, agentDir: getAgentDir() });
+      await loader.reload();
+
       const { session } = await createAgentSession({
         cwd: this.cwd,
+        agentDir: getAgentDir(),
+        authStorage,
+        modelRegistry,
         sessionManager,
+        resourceLoader: loader,
       });
+
+      await session.bindExtensions({});
 
       // 更新映射文件的 sessionFile
       if (session.sessionFile) {
@@ -230,12 +252,10 @@ export class ConversationManager {
       _log(`Session created/restored for ${chatKey}: ${session.sessionId}`);
 
       // 订阅事件以跟踪活跃状态
+      // 注意：这里不清空 activeChatKey，让 pi.on("agent_end") 全局事件处理
       session.subscribe((event: any) => {
-        if (event.type === "agent_end" || event.type === "turn_end") {
-          // 事件被消费后，清理 activeChatKey
-          if (event.type === "agent_end" && this.activeChatKey === chatKey) {
-            this.activeChatKey = null;
-          }
+        if (event.type === "turn_end") {
+          this.activeChatKey = chatKey;
         }
       });
 

@@ -17,7 +17,7 @@ import { UserNameCache } from "./user-name-cache.js";
 
 // ─── 日志 ─────────────────────────────────────────────
 
-const DEBUG = false;
+const DEBUG = true;
 function _log(...args: unknown[]): void {
   if (DEBUG) console.log("[FeishuClient]", ...args);
 }
@@ -163,7 +163,11 @@ export class FeishuClient {
 
       dispatcher.register({
         "im.message.receive_v1": (data: any) => {
-          this.handleInboundMessage(data);
+          try {
+            this.handleInboundMessage(data);
+          } catch (err) {
+            _warn("Unhandled error in message handler:", err);
+          }
         },
         "im.message.message_read_v1": async () => {},
         "im.message.reaction.created_v1": async () => {},
@@ -518,9 +522,12 @@ export class FeishuClient {
 
   /** 处理入站消息事件 */
   private handleInboundMessage(data: FeishuMessageEvent): void {
+    // 同步解析消息，调用回调
+    // 回调是 async 的，但我们不 await 它 —— 事件不阻塞
+    let msg, sender, chatType, chatId, messageId, text, resources, finalText, senderOpenId, threadId;
     try {
-      const msg = data.message;
-      const sender = data.sender;
+      msg = data.message;
+      sender = data.sender;
 
       if (msg.create_time && this.isMessageExpired(msg.create_time)) return;
       if (!this.tryRecordDedup(msg.message_id)) return;
@@ -528,9 +535,9 @@ export class FeishuClient {
       const senderType = sender.sender_type;
       if (senderType === "bot" || senderType === "app") return;
 
-      const chatId = msg.chat_id;
-      const chatType = msg.chat_type;
-      const messageId = msg.message_id;
+      chatId = msg.chat_id;
+      chatType = msg.chat_type;
+      messageId = msg.message_id;
 
       // ── groupMentionOnly 检查 ──
       if (chatType === "group" && this.config.groupMentionOnly) {
@@ -541,29 +548,43 @@ export class FeishuClient {
       }
 
       // 解析消息内容和资源
-      const { text, resources } = this.parseContentWithResources(msg.content, msg.message_type, msg.mentions);
+      const parsed = this.parseContentWithResources(msg.content, msg.message_type, msg.mentions);
+      text = parsed.text || "";
+      resources = parsed.resources;
 
       if (!text && resources.length === 0) return;
 
       // 异步查询用户名（不阻塞主流程）
-      const senderOpenId = sender.sender_id?.open_id || "";
+      senderOpenId = sender.sender_id?.open_id || "";
       if (senderOpenId) {
         this.userNameCache.resolve(senderOpenId, this.client).catch(() => {});
       }
 
       // 构建消息上下文（messageFields 元数据）
       const context = this.buildMessageContext(data, text, chatType);
-      const finalText = context ? context + "\n\n" + text : text;
+      finalText = context ? context + "\n\n" + text : text;
+      threadId = msg.thread_id;
 
       _log(
         `Inbound: chatId=${chatId}, type=${chatType}, msgId=${messageId}, ` +
-        `text=${(text ?? "").substring(0, 50)}..., resources=${resources.length}` +
+        `text=${text.substring(0, 50)}..., resources=${resources.length}` +
         (context ? `, context=${context.length}chars` : ""),
       );
-
-      this.onMessageCallback?.(chatId, messageId, finalText, chatType, resources, senderOpenId, msg.thread_id);
     } catch (err) {
       _warn("Error handling inbound message:", err);
+      return;
+    }
+
+    // 异步调用回调，catch 可能的 reject
+    try {
+      const result = this.onMessageCallback?.(chatId, messageId, finalText, chatType, resources, senderOpenId, threadId);
+      if (result && typeof (result as any).then === "function") {
+        (result as Promise<any>).catch((err: any) => {
+          _warn("Error in message callback:", err);
+        });
+      }
+    } catch (err) {
+      _warn("Error invoking message callback:", err);
     }
   }
 
