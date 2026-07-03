@@ -583,16 +583,11 @@ export default function (pi: ExtensionAPI) {
     const processed = downgradeHeadings(textContent);
     const hasToolCalls = message.content?.some((block: any) => block.type === "toolCall");
 
-    if (hasToolCalls) {
-      const chunks = chunkText(processed, MAX_TEXT_CHUNK);
-      for (const chunk of chunks) {
-        client.sendMessage(state.chatId, chunk, state.userMsgId);
-      }
-    } else {
-      const chunks = chunkText(processed, MAX_TEXT_CHUNK);
-      for (const chunk of chunks) {
-        client.sendMessage(state.chatId, chunk);
-      }
+    // 始终 reply 到用户消息（除非 userMsgId 为空）
+    const replyTo = state.userMsgId || undefined;
+    const chunks = chunkText(processed, MAX_TEXT_CHUNK);
+    for (const chunk of chunks) {
+      client.sendMessage(state.chatId, chunk, replyTo);
     }
 
     flashStatus(`飞书: 📤 推送中 (${textContent.length}字)`);
