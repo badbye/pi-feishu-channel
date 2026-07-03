@@ -22,6 +22,17 @@ export interface FeishuConfig {
    * false = 群聊中所有消息都处理（默认）
    */
   groupMentionOnly?: boolean;
+  /**
+   * 附加到消息前面的飞书消息字段列表。
+   * 支持：message_id, chat_id, chat_type, sender_type, sender_open_id,
+   *       sender_name, message_type, content, create_time, root_id,
+   *       parent_id, thread_id, mentions
+   * 默认：["message_id", "message_type", "content", "root_id", "parent_id",
+   *       "thread_id", "create_time", "mentions", "sender_open_id", "sender_name"]
+   */
+  messageFields?: string[];
+  /** 用户名缓存文件路径（可选，默认 ~/.pi/agent/feishu-user-names.json） */
+  userNameCachePath?: string;
 }
 
 /** 桥接服务状态 */
@@ -35,4 +46,6 @@ export interface FeishuSettingsSection {
   encryptKey?: string;
   verificationToken?: string;
   groupMentionOnly?: boolean;
+  messageFields?: string[];
+  userNameCachePath?: string;
 }

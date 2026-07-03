@@ -11,8 +11,9 @@
 import * as Lark from "@larksuiteoapi/node-sdk";
 import { writeFileSync, mkdirSync, existsSync } from "node:fs";
 import { join } from "node:path";
-import { tmpdir } from "node:os";
+import { tmpdir, homedir } from "node:os";
 import type { FeishuConfig, BridgeStatus } from "./types.js";
+import { UserNameCache } from "./user-name-cache.js";
 
 // ─── 日志 ─────────────────────────────────────────────
 
@@ -99,6 +100,9 @@ export class FeishuClient {
   private botOpenId: string = "";
   private botOpenIdProbed: boolean = false;
 
+  // 用户名缓存
+  private userNameCache: UserNameCache;
+
   // 回调 — 扩展为包含资源列表
   private onMessageCallback:
     | ((
@@ -128,6 +132,11 @@ export class FeishuClient {
     if (!existsSync(MEDIA_TEMP_DIR)) {
       mkdirSync(MEDIA_TEMP_DIR, { recursive: true });
     }
+
+    // 初始化用户名缓存
+    const cachePath = config.userNameCachePath || join(homedir(), ".pi", "agent", "feishu-user-names.json");
+    this.userNameCache = new UserNameCache(cachePath);
+    this.userNameCache.load();
   }
 
   // ─── 公开 API ───────────────────────────────────────
@@ -532,12 +541,23 @@ export class FeishuClient {
 
       if (!text && resources.length === 0) return;
 
+      // 异步查询用户名（不阻塞主流程）
+      const senderOpenId = sender.sender_id?.open_id || "";
+      if (senderOpenId) {
+        this.userNameCache.resolve(senderOpenId, this.client).catch(() => {});
+      }
+
+      // 构建消息上下文（messageFields 元数据）
+      const context = this.buildMessageContext(data, text, chatType);
+      const finalText = context ? context + "\n\n" + text : text;
+
       _log(
         `Inbound: chatId=${chatId}, type=${chatType}, msgId=${messageId}, ` +
-        `text=${(text ?? "").substring(0, 50)}..., resources=${resources.length}`,
+        `text=${(text ?? "").substring(0, 50)}..., resources=${resources.length}` +
+        (context ? `, context=${context.length}chars` : ""),
       );
 
-      this.onMessageCallback?.(chatId, messageId, text ?? "", chatType, resources);
+      this.onMessageCallback?.(chatId, messageId, finalText, chatType, resources);
     } catch (err) {
       _warn("Error handling inbound message:", err);
     }
@@ -706,6 +726,87 @@ export class FeishuClient {
     if (!list.length) return false;
     if (!this.botOpenId) return true;  // botOpenId 未知时放行
     return list.some((m) => m.id.open_id === this.botOpenId || m.id.union_id === this.botOpenId);
+  }
+
+  // ─── 消息字段上下文 ───────────────────────────────────
+
+  /** 字段中文标签 */
+  private static readonly FIELD_LABELS: Record<string, string> = {
+    message_id: "消息 ID",
+    chat_id: "聊天 ID",
+    chat_type: "聊天类型",
+    sender_type: "发送者类型",
+    sender_open_id: "发送者 open_id",
+    sender_name: "发送者名称",
+    message_type: "消息类型",
+    content: "消息体",
+    create_time: "发送时间",
+    root_id: "话题根消息 ID",
+    parent_id: "回复的父消息 ID",
+    thread_id: "话题 ID",
+    mentions: "@ 提及",
+  };
+
+  /**
+   * 根据 messageFields 配置构建消息上下文文本。
+   * 空值字段会被裁剪掉。
+   */
+  private buildMessageContext(
+    data: FeishuMessageEvent,
+    text: string,
+    chatType: "p2p" | "group",
+  ): string {
+    const fields = this.config.messageFields;
+    if (!fields || fields.length === 0) return "";
+
+    const msg = data.message;
+    const sender = data.sender;
+    const senderOpenId = sender.sender_id?.open_id || "";
+
+    // 获取字段值（返回 undefined 表示空，会被裁剪）
+    const getValue = (field: string): string | undefined => {
+      switch (field) {
+        case "message_id":    return msg.message_id || undefined;
+        case "chat_id":       return msg.chat_id || undefined;
+        case "chat_type":     return chatType;
+        case "sender_type":   return sender.sender_type || undefined;
+        case "sender_open_id": return senderOpenId || undefined;
+        case "sender_name":   return senderOpenId ? this.userNameCache.get(senderOpenId) || undefined : undefined;
+        case "message_type":  return msg.message_type || undefined;
+        case "content":       return text || undefined;
+        case "create_time":   return msg.create_time ? new Date(parseInt(msg.create_time, 10)).toISOString() : undefined;
+        case "root_id":       return msg.root_id || undefined;
+        case "parent_id":     return msg.parent_id || undefined;
+        case "thread_id":     return msg.thread_id || undefined;
+        case "mentions": {
+          const list = msg.mentions;
+          if (!list || list.length === 0) return undefined;
+          return list.map((m) => m.name || m.id.open_id || "").filter(Boolean).join(", ");
+        }
+        default:              return undefined;
+      }
+    };
+
+    // 格式化 mentions 的标签
+    const getLabel = (field: string): string => {
+      return FeishuClient.FIELD_LABELS[field] ?? field;
+    };
+
+    const lines: string[] = [];
+    for (const field of fields) {
+      const value = getValue(field);
+      if (value !== undefined && value !== "") {
+        lines.push(`- ${getLabel(field)}：${value}`);
+      }
+    }
+
+    if (lines.length === 0) return "";
+    return `消息元数据：\n${lines.join("\n")}`;
+  }
+
+  /** 获取用户名缓存（供外部使用） */
+  getUserNameCache(): UserNameCache {
+    return this.userNameCache;
   }
 
   // ─── 交互卡片构建 ──────────────────────────────────────

@@ -91,6 +91,14 @@ function readFeishuFromSettingsFile(filePath: string): Record<string, string | b
     if (typeof fs.groupMentionOnly === "boolean") {
       result.groupMentionOnly = fs.groupMentionOnly;
     }
+    // messageFields 是 string[] 类型
+    if (Array.isArray(fs.messageFields)) {
+      result.messageFields = fs.messageFields;
+    }
+    // userNameCachePath 是 string 类型
+    if (typeof fs.userNameCachePath === "string") {
+      result.userNameCachePath = fs.userNameCachePath;
+    }
     return result;
   } catch {
     return {};
@@ -116,6 +124,23 @@ function loadConfig(): FeishuConfig {
     groupMentionOnly = s.groupMentionOnly;
   }
 
+  // messageFields: env(逗号分隔) > settings > 默认值
+  const defaultFields = [
+    "message_id", "message_type", "content", "root_id", "parent_id",
+    "thread_id", "create_time", "mentions", "sender_open_id", "sender_name",
+  ];
+  let messageFields: string[];
+  if (process.env.FEISHU_MESSAGE_FIELDS !== undefined) {
+    messageFields = process.env.FEISHU_MESSAGE_FIELDS.split(",").map((f) => f.trim()).filter(Boolean);
+  } else if (Array.isArray(s.messageFields)) {
+    messageFields = s.messageFields;
+  } else {
+    messageFields = defaultFields;
+  }
+
+  // userNameCachePath: env > settings
+  const userNameCachePath = process.env.FEISHU_USER_NAME_CACHE_PATH || s.userNameCachePath || undefined;
+
   return {
     appId: process.env.FEISHU_APP_ID || s.appId || "",
     appSecret: process.env.FEISHU_APP_SECRET || s.appSecret || "",
@@ -123,6 +148,8 @@ function loadConfig(): FeishuConfig {
     encryptKey: process.env.FEISHU_ENCRYPT_KEY || s.encryptKey || undefined,
     verificationToken: process.env.FEISHU_VERIFICATION_TOKEN || s.verificationToken || undefined,
     groupMentionOnly,
+    messageFields,
+    userNameCachePath,
   };
 }
 
@@ -201,6 +228,16 @@ export default function (pi: ExtensionAPI) {
     type: "string",
     default: "",
   });
+  pi.registerFlag("feishu-message-fields", {
+    description: "附加到消息前面的飞书消息字段列表（逗号分隔）",
+    type: "string",
+    default: "",
+  });
+  pi.registerFlag("feishu-user-name-cache-path", {
+    description: "用户名缓存文件路径",
+    type: "string",
+    default: "",
+  });
 
   // ─── 启动飞书客户端 ──────────────────────────────────
 
@@ -217,6 +254,8 @@ export default function (pi: ExtensionAPI) {
       encryptKey: "feishu-encrypt-key",
       verificationToken: "feishu-verification-token",
       groupMentionOnly: "feishu-group-mention-only",
+      messageFields: "feishu-message-fields",
+      userNameCachePath: "feishu-user-name-cache-path",
     };
     const overrides: Partial<FeishuConfig> = {};
     for (const [key, flag] of Object.entries(flagMap)) {
@@ -224,6 +263,8 @@ export default function (pi: ExtensionAPI) {
       if (val) {
         if (key === "groupMentionOnly") {
           (overrides as any)[key] = val === "true" || val === "1";
+        } else if (key === "messageFields") {
+          (overrides as any)[key] = String(val).split(",").map((f) => f.trim()).filter(Boolean);
         } else {
           (overrides as any)[key] = String(val);
         }
