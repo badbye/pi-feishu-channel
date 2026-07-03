@@ -672,6 +672,7 @@ export class FeishuClient {
   /**
    * 探测 Bot 自己的 open_id，用于 mention 判断和 mention 占位符移除。
    * 通过调用飞书 bot/v3/info API 获取。
+   * 连接成功后只探测一次，失败时会打印提示但不会中断连接。
    */
   private async probeBotOpenId(): Promise<void> {
     if (this.botOpenIdProbed) return;
@@ -686,9 +687,13 @@ export class FeishuClient {
         this.botOpenId = openId;
         this.botOpenIdProbed = true;
         _log(`Bot open_id probed: ${openId}`);
+      } else {
+        _warn("probeBotOpenId: response missing open_id, groupMentionOnly may not work correctly");
       }
     } catch (err) {
-      _warn("Failed to probe bot open_id:", err);
+      _warn("⚠️ 无法获取机器人身份信息（bot/v3/info 请求失败），groupMentionOnly 功能可能不正常。");
+      _warn("  `groupMentionOnly: true` 时，群聊中所有消息都会被处理（因为没有 bot 身份来对比 @ 信息）。");
+      _warn("  详情：" + (err instanceof Error ? err.message : String(err)));
     }
   }
 
