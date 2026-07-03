@@ -91,6 +91,9 @@ function readFeishuFromSettingsFile(filePath: string): Record<string, string | b
     if (typeof fs.userNameCachePath === "string") {
       result.userNameCachePath = fs.userNameCachePath;
     }
+    if (typeof fs.sessionMapPath === "string") {
+      result.sessionMapPath = fs.sessionMapPath;
+    }
     return result;
   } catch {
     return {};
@@ -129,6 +132,7 @@ function loadConfig(): FeishuConfig {
   }
 
   const userNameCachePath = process.env.FEISHU_USER_NAME_CACHE_PATH || s.userNameCachePath || undefined;
+  const sessionMapPath = process.env.FEISHU_SESSION_MAP_PATH || s.sessionMapPath || undefined;
 
   return {
     appId: process.env.FEISHU_APP_ID || s.appId || "",
@@ -139,6 +143,7 @@ function loadConfig(): FeishuConfig {
     groupMentionOnly,
     messageFields,
     userNameCachePath,
+    sessionMapPath,
   };
 }
 
@@ -227,6 +232,11 @@ export default function (pi: ExtensionAPI) {
     type: "string",
     default: "",
   });
+  pi.registerFlag("feishu-session-map-path", {
+    description: "Session 映射文件路径",
+    type: "string",
+    default: "",
+  });
 
   // ─── 启动飞书客户端 ──────────────────────────────────
 
@@ -245,6 +255,7 @@ export default function (pi: ExtensionAPI) {
       groupMentionOnly: "feishu-group-mention-only",
       messageFields: "feishu-message-fields",
       userNameCachePath: "feishu-user-name-cache-path",
+      sessionMapPath: "feishu-session-map-path",
     };
     const overrides: Partial<FeishuConfig> = {};
     for (const [key, flag] of Object.entries(flagMap)) {
@@ -953,7 +964,7 @@ export default function (pi: ExtensionAPI) {
 
   pi.on("session_start", async (_event, ctx) => {
     ctxRef = ctx;
-    conversationManager = new ConversationManager(process.cwd(), config.userNameCachePath ? undefined : undefined);
+    conversationManager = new ConversationManager(process.cwd(), config.sessionMapPath);
     updateStatus(ctx, "disconnected");
 
     try {

@@ -38,7 +38,7 @@ export interface SessionInfo {
 
 // ─── Constants ────────────────────────────────────────
 
-const DEFAULT_MAP_PATH = join(homedir(), ".pi", "agent", "feishu-session-map.json");
+export const DEFAULT_MAP_PATH = join(homedir(), ".pi", "agent", "feishu-session-map.json");
 
 // ─── ConversationManager ──────────────────────────────
 
@@ -58,6 +58,11 @@ export class ConversationManager {
   ) {
     this.mapFilePath = mapFilePath || DEFAULT_MAP_PATH;
     this.loadMap();
+  }
+
+  /** 获取当前使用的映射文件路径 */
+  getMapFilePath(): string {
+    return this.mapFilePath;
   }
 
   // ─── 公开 API ─────────────────────────────────────

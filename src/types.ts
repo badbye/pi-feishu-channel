@@ -33,6 +33,8 @@ export interface FeishuConfig {
   messageFields?: string[];
   /** 用户名缓存文件路径（可选，默认 ~/.pi/agent/feishu-user-names.json） */
   userNameCachePath?: string;
+  /** Session 映射文件路径（可选，默认 ~/.pi/agent/feishu-session-map.json） */
+  sessionMapPath?: string;
 }
 
 /** 桥接服务状态 */
@@ -48,4 +50,5 @@ export interface FeishuSettingsSection {
   groupMentionOnly?: boolean;
   messageFields?: string[];
   userNameCachePath?: string;
+  sessionMapPath?: string;
 }
