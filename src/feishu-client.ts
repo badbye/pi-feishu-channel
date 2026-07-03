@@ -103,7 +103,7 @@ export class FeishuClient {
   // 用户名缓存
   private userNameCache: UserNameCache;
 
-  // 回调 — 扩展为包含资源列表
+  // 回调
   private onMessageCallback:
     | ((
         chatId: string,
@@ -111,6 +111,8 @@ export class FeishuClient {
         text: string,
         chatType: "p2p" | "group",
         resources: InboundResource[],
+        senderOpenId: string,
+        threadId: string | undefined,
       ) => void)
     | null = null;
   private onStatusChangeCallback: ((status: BridgeStatus) => void) | null = null;
@@ -496,6 +498,8 @@ export class FeishuClient {
       text: string,
       chatType: "p2p" | "group",
       resources: InboundResource[],
+      senderOpenId: string,
+      threadId: string | undefined,
     ) => void,
   ): void {
     this.onMessageCallback = cb;
@@ -557,7 +561,7 @@ export class FeishuClient {
         (context ? `, context=${context.length}chars` : ""),
       );
 
-      this.onMessageCallback?.(chatId, messageId, finalText, chatType, resources);
+      this.onMessageCallback?.(chatId, messageId, finalText, chatType, resources, senderOpenId, msg.thread_id);
     } catch (err) {
       _warn("Error handling inbound message:", err);
     }
