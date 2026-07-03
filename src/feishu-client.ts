@@ -691,9 +691,9 @@ export class FeishuClient {
         _warn("probeBotOpenId: response missing open_id, groupMentionOnly may not work correctly");
       }
     } catch (err) {
-      _warn("⚠️ 无法获取机器人身份信息（bot/v3/info 请求失败），groupMentionOnly 功能可能不正常。");
-      _warn("  `groupMentionOnly: true` 时，群聊中所有消息都会被处理（因为没有 bot 身份来对比 @ 信息）。");
-      _warn("  详情：" + (err instanceof Error ? err.message : String(err)));
+      _warn("⚠️ Failed to probe bot identity (bot/v3/info request failed), groupMentionOnly may not work correctly.");
+      _warn("  When `groupMentionOnly: true`, all group messages will be processed (no bot identity to match @ mentions).");
+      _warn("  Detail: " + (err instanceof Error ? err.message : String(err)));
     }
   }
 
