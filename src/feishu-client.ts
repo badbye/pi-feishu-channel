@@ -813,6 +813,99 @@ export class FeishuClient {
     return this.userNameCache;
   }
 
+  // ─── 飞书 API 工具方法 ────────────────────────────────
+
+  /**
+   * 获取指定消息的完整内容。
+   * GET /open-apis/im/v1/messages/:message_id
+   */
+  async getMessage(messageId: string): Promise<any> {
+    const res = await this.client.request({
+      url: `/open-apis/im/v1/messages/${messageId}`,
+      method: "GET",
+    });
+    return res?.data || res;
+  }
+
+  /**
+   * 获取聊天历史消息。
+   * GET /open-apis/im/v1/messages
+   * @param chatId 聊天 ID（container_id）
+   * @param options 可选参数
+   */
+  async getChatHistory(
+    chatId: string,
+    options?: {
+      anchorId?: string;
+      direction?: "before" | "after";
+      pageSize?: number;
+      pageToken?: string;
+    },
+  ): Promise<{ items: any[]; hasMore: boolean; pageToken?: string }> {
+    const params: Record<string, string> = {
+      container_id_type: "chat",
+      container_id: chatId,
+      page_size: String(options?.pageSize ?? 20),
+      sort_type: "ByCreateTimeDesc",
+    };
+    if (options?.anchorId) {
+      params.page_token = options.anchorId;
+    }
+    if (options?.direction) {
+      params.sort_type = options.direction === "after" ? "ByCreateTimeAsc" : "ByCreateTimeDesc";
+    }
+    if (options?.pageToken) {
+      params.page_token = options.pageToken;
+    }
+    const res = await this.client.request({
+      url: "/open-apis/im/v1/messages",
+      method: "GET",
+      params,
+    });
+    const data = res?.data || res || {};
+    return {
+      items: data.items || [],
+      hasMore: data.has_more || false,
+      pageToken: data.page_token,
+    };
+  }
+
+  /**
+   * 获取聊天详细信息。
+   * GET /open-apis/im/v1/chats/:chat_id
+   */
+  async getChatInfo(chatId: string): Promise<any> {
+    const res = await this.client.request({
+      url: `/open-apis/im/v1/chats/${chatId}`,
+      method: "GET",
+    });
+    return res?.data || res;
+  }
+
+  /**
+   * 获取获取指定消息的回复列表。
+   * GET /open-apis/im/v1/messages/:message_id/reply
+   */
+  async getMessageReplies(messageId: string, options?: { pageSize?: number; pageToken?: string }): Promise<{ items: any[]; hasMore: boolean; pageToken?: string }> {
+    const params: Record<string, string> = {
+      page_size: String(options?.pageSize ?? 20),
+    };
+    if (options?.pageToken) {
+      params.page_token = options.pageToken;
+    }
+    const res = await this.client.request({
+      url: `/open-apis/im/v1/messages/${messageId}/reply`,
+      method: "GET",
+      params,
+    });
+    const data = res?.data || res || {};
+    return {
+      items: data.items || [],
+      hasMore: data.has_more || false,
+      pageToken: data.page_token,
+    };
+  }
+
   // ─── 交互卡片构建 ──────────────────────────────────────
 
   /** v2 卡片外壳 */

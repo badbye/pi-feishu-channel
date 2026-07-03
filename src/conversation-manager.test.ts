@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
-import { unlinkSync, mkdirSync, existsSync, writeFileSync } from "node:fs";
+import { unlinkSync, mkdirSync, existsSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ConversationManager } from "./conversation-manager.js";

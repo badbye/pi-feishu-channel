@@ -955,6 +955,248 @@ export default function (pi: ExtensionAPI) {
     },
   });
 
+  // ─── 注册飞书上下文查询工具 ────────────────────────────
+
+  const GetFeishuMessageParams = {
+    type: "object" as const,
+    properties: {
+      message_id: { type: "string" as const, description: "飞书消息 ID (message_id)" },
+    },
+    required: ["message_id"],
+  };
+
+  pi.registerTool({
+    name: "get_feishu_message",
+    label: "获取飞书消息详情",
+    description: [
+      "获取飞书单条消息的完整内容。",
+      "仅在以下情况使用：",
+      "(1) 消息没有 root_id / parent_id / thread_id（不在回复链中）时，需要查看消息的原始内容",
+      "(2) 已有 root_id 但想单独查看某条具体消息的完整信息",
+      "返回内容包含：消息 ID、消息类型、发送者 open_id、消息体原始 JSON、发送时间、",
+      "mentions 列表、root_id、parent_id、thread_id（如有）",
+    ].join("\n"),
+    parameters: GetFeishuMessageParams,
+    async execute(
+      _toolCallId: string,
+      params: Static<typeof GetFeishuMessageParams>,
+      _signal: AbortSignal | undefined,
+      _onUpdate: any,
+      _ctx: ExtensionContext,
+    ) {
+      if (!client || client.getStatus() !== "connected") {
+        return { content: [{ type: "text" as const, text: "错误: 飞书 Bot 未连接。" }], details: {} as Record<string, unknown> };
+      }
+      try {
+        const messageId = params.message_id as string;
+        const result = await client.getMessage(messageId);
+        return {
+          content: [{ type: "text" as const, text: JSON.stringify(result, null, 2) }],
+          details: { message: result } as Record<string, unknown>,
+        };
+      } catch (err: any) {
+        return { content: [{ type: "text" as const, text: `查询失败: ${err?.message || err}` }], details: {} as Record<string, unknown> };
+      }
+    },
+  });
+
+  const GetFeishuThreadContextParams = {
+    type: "object" as const,
+    properties: {
+      root_id: { type: "string" as const, description: "根消息 ID (root_id)，回复链的起点" },
+      msg_id: { type: "string" as const, description: "当前消息 ID（可选），不指定则获取 root 到最新的全部消息" },
+      include_off_chain: {
+        type: "boolean" as const,
+        description: "是否包含两条消息之间但不在回复链上的消息（如同时间段的其它并发讨论），默认 false",
+      },
+    },
+    required: ["root_id"],
+  };
+
+  /** 递归获取消息的回复链 */
+  async function collectThreadMessages(rootId: string, untilMsgId?: string, includeOffChain?: boolean): Promise<any[]> {
+    const allMessages: any[] = [];
+    const visited = new Set<string>();
+    let pageToken: string | undefined;
+
+    // Get the root message chat_id first
+    const rootMsg = await client!.getMessage(rootId);
+    const rootItem = rootMsg?.items?.[0] || rootMsg?.data?.items?.[0] || rootMsg;
+    const chatId = rootItem?.chat_id || rootItem?.chatId;
+    if (!chatId) {
+      // Try to get from the original response format
+      const chatIdField = rootMsg?.chat_id || rootMsg?.chatId;
+      if (!chatIdField) return [{ id: rootId, error: "cannot determine chat_id" }];
+    }
+
+    do {
+      const page = await client!.getChatHistory(chatId, {
+        anchorId: pageToken ? undefined : rootId,
+        direction: "after",
+        pageSize: 50,
+        pageToken,
+      });
+      for (const msg of page.items) {
+        const mid = msg.message_id || msg.messageId || msg.id;
+        if (!mid || visited.has(mid)) continue;
+        visited.add(mid);
+
+        // If not includeOffChain, only keep messages in the reply chain
+        if (!includeOffChain) {
+          const parentId = msg.parent_id || msg.parentId || msg.root_id || msg.rootId;
+          // First message (root) or direct child in chain
+          if (mid === rootId || parentId === rootId || allMessages.some((m) => m.id === parentId)) {
+            allMessages.push({
+              id: mid,
+              parent_id: msg.parent_id || msg.parentId,
+              root_id: msg.root_id || msg.rootId,
+              sender: msg.sender || msg.senderId,
+              msg_type: msg.msg_type || msg.messageType,
+              content: msg.content,
+              create_time: msg.create_time || msg.createTime,
+            });
+          }
+        } else {
+          allMessages.push({
+            id: mid,
+            parent_id: msg.parent_id || msg.parentId,
+            root_id: msg.root_id || msg.rootId,
+            sender: msg.sender || msg.senderId,
+            msg_type: msg.msg_type || msg.messageType,
+            content: msg.content,
+            create_time: msg.create_time || msg.createTime,
+          });
+        }
+
+        if (untilMsgId && mid === untilMsgId) break;
+      }
+      if (untilMsgId && visited.has(untilMsgId)) break;
+      pageToken = page.hasMore ? page.pageToken : undefined;
+    } while (pageToken);
+
+    return allMessages.sort((a, b) => (a.create_time || "").localeCompare(b.create_time || ""));
+  }
+
+  pi.registerTool({
+    name: "get_feishu_thread_context",
+    label: "获取飞书回复链上下文",
+    description: [
+      "获取飞书消息的回复链上下文。",
+      "传入 root_id（根消息 ID）和可选的 msg_id（当前消息 ID），获取从 root 到 msg 之间的所有消息。",
+      "如果 msg_id 为空，则获取 root 到最新的全部回复。",
+      "include_off_chain=true 时，还会包含同一时间段内不在回复链上但与主题相关的其它消息。",
+      "返回按时间排序的消息列表。",
+    ].join("\n"),
+    parameters: GetFeishuThreadContextParams,
+    async execute(
+      _toolCallId: string,
+      params: Static<typeof GetFeishuThreadContextParams>,
+      _signal: AbortSignal | undefined,
+      _onUpdate: any,
+      _ctx: ExtensionContext,
+    ) {
+      if (!client || client.getStatus() !== "connected") {
+        return { content: [{ type: "text" as const, text: "错误: 飞书 Bot 未连接。" }], details: {} as Record<string, unknown> };
+      }
+      try {
+        const rootId = params.root_id as string;
+        const msgId = params.msg_id as string | undefined;
+        const includeOffChain = params.include_off_chain as boolean | undefined;
+        const messages = await collectThreadMessages(
+          rootId,
+          msgId,
+          includeOffChain || false,
+        );
+        const summary = `返回 ${messages.length} 条消息`;
+        return {
+          content: [{ type: "text" as const, text: `${summary}:\n\n${JSON.stringify(messages, null, 2)}` }],
+          details: { messages } as Record<string, unknown>,
+        };
+      } catch (err: any) {
+        return { content: [{ type: "text" as const, text: `查询失败: ${err?.message || err}` }], details: {} as Record<string, unknown> };
+      }
+    },
+  });
+
+  const GetFeishuChatHistoryParams = {
+    type: "object" as const,
+    properties: {
+      chat_id: { type: "string" as const, description: "飞书聊天 ID (chat_id)" },
+      anchor_id: { type: "string" as const, description: "锚点消息 ID（可选），以此消息为基准查询前后消息" },
+      direction: {
+        type: "string" as const,
+        enum: ["before", "after"] as string[],
+        description: "查询方向：'before'=获取锚点之前的消息（历史），'after'=获取锚点之后的消息（新消息），默认 'before'",
+      },
+      page_size: {
+        type: "number" as const,
+        description: "每页条数（1-100），默认 20",
+      },
+      page_token: {
+        type: "string" as const,
+        description: "分页令牌（可选），用于翻页",
+      },
+    },
+    required: ["chat_id"],
+  };
+
+  pi.registerTool({
+    name: "get_feishu_chat_history",
+    label: "获取飞书聊天历史",
+    description: [
+      "获取飞书聊天的历史消息。支持分页和按锚点消息查询前后消息。",
+      "使用场景：",
+      "(1) direction='before' + anchor_id=当前消息：查看此消息之前的讨论背景",
+      "(2) direction='after' + anchor_id=当前消息：检查此消息之后有没有新消息（判断是否修改已有回复）",
+      "(3) 不传 anchor_id：获取最近的消息",
+      "返回 has_more 和 page_token 支持翻页。",
+    ].join("\n"),
+    parameters: GetFeishuChatHistoryParams,
+    async execute(
+      _toolCallId: string,
+      params: Static<typeof GetFeishuChatHistoryParams>,
+      _signal: AbortSignal | undefined,
+      _onUpdate: any,
+      _ctx: ExtensionContext,
+    ) {
+      if (!client || client.getStatus() !== "connected") {
+        return { content: [{ type: "text" as const, text: "错误: 飞书 Bot 未连接。" }], details: {} as Record<string, unknown> };
+      }
+      try {
+        const chatIdForHistory: string = (params.chat_id as any) || "";
+        const rawDirection: string = (params.direction as any) || "before";
+        const direction: "before" | "after" = (rawDirection === "after") ? "after" : "before";
+        const anchorId: string | undefined = params.anchor_id as any;
+        const pageToken: string | undefined = params.page_token as any;
+        const pageSize: number = (params.page_size as any) || 20;
+        const result = await client.getChatHistory(chatIdForHistory, {
+          anchorId,
+          direction,
+          pageSize: Math.min(Math.max(pageSize, 1), 100),
+          pageToken,
+        });
+        const summary = `返回 ${result.items.length} 条消息${result.hasMore ? "，还有更多" : "，已到末尾"}`;
+        const text = [
+          summary,
+          "",
+          ...result.items.map((msg: any) => {
+            const id = msg.message_id || msg.messageId || "?";
+            const sender = msg.sender?.id?.open_id || msg.senderId || "?";
+            const type = msg.msg_type || msg.messageType || "?";
+            const time = msg.create_time || msg.createTime || "?";
+            return `[${time}] ${sender} (${type}): ${id}`;
+          }),
+        ].join("\n");
+        return {
+          content: [{ type: "text" as const, text }],
+          details: { messages: result } as Record<string, unknown>,
+        };
+      } catch (err: any) {
+        return { content: [{ type: "text" as const, text: `查询失败: ${err?.message || err}` }], details: {} as Record<string, unknown> };
+      }
+    },
+  });
+
   // ─── 会话生命周期 ─────────────────────────────────────
 
   pi.on("session_start", async (_event, ctx) => {
