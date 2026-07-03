@@ -97,6 +97,7 @@ export class FeishuClient {
 
   // Bot 身份（连接后探测）
   private botOpenId: string = "";
+  private botOpenIdProbed: boolean = false;
 
   // 回调 — 扩展为包含资源列表
   private onMessageCallback:
@@ -194,6 +195,9 @@ export class FeishuClient {
           this.setStatus("error");
         },
       });
+
+      // 连接成功后探测 Bot 身份
+      await this.probeBotOpenId();
 
       this.patchCardEvents();
       this.startDedupSweep();
@@ -515,6 +519,14 @@ export class FeishuClient {
       const chatType = msg.chat_type;
       const messageId = msg.message_id;
 
+      // ── groupMentionOnly 检查 ──
+      if (chatType === "group" && this.config.groupMentionOnly) {
+        if (!this.isMentioned(msg.mentions)) {
+          _log(`Ignored (not mentioned): ${messageId}`);
+          return;
+        }
+      }
+
       // 解析消息内容和资源
       const { text, resources } = this.parseContentWithResources(msg.content, msg.message_type, msg.mentions);
 
@@ -655,6 +667,40 @@ export class FeishuClient {
       }
     }
     return result;
+  }
+
+  /**
+   * 探测 Bot 自己的 open_id，用于 mention 判断和 mention 占位符移除。
+   * 通过调用飞书 bot/v3/info API 获取。
+   */
+  private async probeBotOpenId(): Promise<void> {
+    if (this.botOpenIdProbed) return;
+    try {
+      const res = await this.client.request({
+        url: "/open-apis/bot/v3/info",
+        method: "GET",
+      });
+      // 响应结构：{ code, data: { activate_status, app_name, open_id, ... } }
+      const openId = (res as any)?.bot?.open_id || (res as any)?.data?.open_id || (res as any)?.open_id;
+      if (openId) {
+        this.botOpenId = openId;
+        this.botOpenIdProbed = true;
+        _log(`Bot open_id probed: ${openId}`);
+      }
+    } catch (err) {
+      _warn("Failed to probe bot open_id:", err);
+    }
+  }
+
+  /**
+   * 检查消息的 mentions 中是否包含 Bot 自己。
+   * 如果 botOpenId 尚未探测到，则返回 true（通过所有 mention 检查）。
+   */
+  private isMentioned(mentions?: FeishuMessageEvent["message"]["mentions"]): boolean {
+    const list = mentions ?? [];
+    if (!list.length) return false;
+    if (!this.botOpenId) return true;  // botOpenId 未知时放行
+    return list.some((m) => m.id.open_id === this.botOpenId || m.id.union_id === this.botOpenId);
   }
 
   // ─── 交互卡片构建 ──────────────────────────────────────

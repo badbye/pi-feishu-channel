@@ -16,6 +16,12 @@ export interface FeishuConfig {
   encryptKey?: string;
   /** 事件验证令牌（可选） */
   verificationToken?: string;
+  /**
+   * 群聊中仅当被 @ 时才回复。
+   * true  = 群聊中只有被 @ 才处理消息
+   * false = 群聊中所有消息都处理（默认）
+   */
+  groupMentionOnly?: boolean;
 }
 
 /** 桥接服务状态 */
@@ -28,4 +34,5 @@ export interface FeishuSettingsSection {
   domain?: string;
   encryptKey?: string;
   verificationToken?: string;
+  groupMentionOnly?: boolean;
 }

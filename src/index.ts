@@ -73,20 +73,25 @@ function toolDisplayName(name: string): string {
 
 // ─── 从 Pi settings.json 读取 feishu 配置段 ──────────────
 
-function readFeishuFromSettingsFile(filePath: string): Record<string, string> {
+function readFeishuFromSettingsFile(filePath: string): Record<string, string | boolean> {
   try {
     if (!existsSync(filePath)) return {};
     const raw = readFileSync(filePath, "utf-8");
     const json = JSON.parse(raw);
     const fs = json?.feishu;
     if (!fs || typeof fs !== "object") return {};
-    return {
+    const result: Record<string, string | boolean> = {
       appId: fs.appId ?? fs.app_id ?? "",
       appSecret: fs.appSecret ?? fs.app_secret ?? "",
       domain: fs.domain ?? "",
       encryptKey: fs.encryptKey ?? fs.encrypt_key ?? "",
       verificationToken: fs.verificationToken ?? fs.verification_token ?? "",
     };
+    // groupMentionOnly 是 boolean 类型
+    if (typeof fs.groupMentionOnly === "boolean") {
+      result.groupMentionOnly = fs.groupMentionOnly;
+    }
+    return result;
   } catch {
     return {};
   }
@@ -99,9 +104,17 @@ function loadConfig(): FeishuConfig {
   const projectSettings = readFeishuFromSettingsFile(
     join(process.cwd(), ".pi", "settings.json"),
   );
-  const s: Record<string, string> = { ...globalSettings, ...projectSettings };
+  const s: Record<string, any> = { ...globalSettings, ...projectSettings };
 
   const domain = (process.env.FEISHU_DOMAIN || s.domain || "feishu") as "feishu" | "lark";
+
+  // groupMentionOnly: env > settings (默认 false)
+  let groupMentionOnly = false;
+  if (process.env.FEISHU_GROUP_MENTION_ONLY !== undefined) {
+    groupMentionOnly = process.env.FEISHU_GROUP_MENTION_ONLY === "1" || process.env.FEISHU_GROUP_MENTION_ONLY === "true";
+  } else if (typeof s.groupMentionOnly === "boolean") {
+    groupMentionOnly = s.groupMentionOnly;
+  }
 
   return {
     appId: process.env.FEISHU_APP_ID || s.appId || "",
@@ -109,6 +122,7 @@ function loadConfig(): FeishuConfig {
     domain,
     encryptKey: process.env.FEISHU_ENCRYPT_KEY || s.encryptKey || undefined,
     verificationToken: process.env.FEISHU_VERIFICATION_TOKEN || s.verificationToken || undefined,
+    groupMentionOnly,
   };
 }
 
@@ -182,6 +196,11 @@ export default function (pi: ExtensionAPI) {
     type: "string",
     default: "",
   });
+  pi.registerFlag("feishu-group-mention-only", {
+    description: "群聊中仅当被 @ 时才回复 (true/false)",
+    type: "string",
+    default: "",
+  });
 
   // ─── 启动飞书客户端 ──────────────────────────────────
 
@@ -197,11 +216,18 @@ export default function (pi: ExtensionAPI) {
       domain: "feishu-domain",
       encryptKey: "feishu-encrypt-key",
       verificationToken: "feishu-verification-token",
+      groupMentionOnly: "feishu-group-mention-only",
     };
     const overrides: Partial<FeishuConfig> = {};
     for (const [key, flag] of Object.entries(flagMap)) {
       const val = pi.getFlag(flag);
-      if (val) (overrides as any)[key] = String(val);
+      if (val) {
+        if (key === "groupMentionOnly") {
+          (overrides as any)[key] = val === "true" || val === "1";
+        } else {
+          (overrides as any)[key] = String(val);
+        }
+      }
     }
     config = { ...config, ...overrides };
 
