@@ -88,11 +88,8 @@ function readFeishuFromSettingsFile(filePath: string): Record<string, string | b
     if (Array.isArray(fs.messageFields)) {
       result.messageFields = fs.messageFields;
     }
-    if (typeof fs.userNameCachePath === "string") {
-      result.userNameCachePath = fs.userNameCachePath;
-    }
-    if (typeof fs.sessionMapPath === "string") {
-      result.sessionMapPath = fs.sessionMapPath;
+    if (typeof fs.feishuDataPath === "string") {
+      result.feishuDataPath = fs.feishuDataPath;
     }
     return result;
   } catch {
@@ -131,8 +128,7 @@ function loadConfig(): FeishuConfig {
     messageFields = defaultFields;
   }
 
-  const userNameCachePath = process.env.FEISHU_USER_NAME_CACHE_PATH || s.userNameCachePath || undefined;
-  const sessionMapPath = process.env.FEISHU_SESSION_MAP_PATH || s.sessionMapPath || undefined;
+  const feishuDataPath = process.env.FEISHU_DATA_PATH || s.feishuDataPath || undefined;
 
   return {
     appId: process.env.FEISHU_APP_ID || s.appId || "",
@@ -142,8 +138,7 @@ function loadConfig(): FeishuConfig {
     verificationToken: process.env.FEISHU_VERIFICATION_TOKEN || s.verificationToken || undefined,
     groupMentionOnly,
     messageFields,
-    userNameCachePath,
-    sessionMapPath,
+    feishuDataPath,
   };
 }
 
@@ -169,27 +164,11 @@ export default function (pi: ExtensionAPI) {
   let conversationManager: ConversationManager;
   let feishuStarted = false;
 
-  /** 每个 chatKey 的聊天状态 */
+  /** 每个 chatKey 的聊天状态（用于进度卡片等 UI 追踪） */
   const chatStates: Map<string, ChatState> = new Map();
 
-  // ─── 消息队列（每个 chatKey 独立排队）────────────────────
-
-  interface QueuedMessage {
-    chatId: string;
-    msgId: string;
-    text: string;
-    resources: InboundResource[];
-    chatType: "p2p" | "group";
-    senderOpenId: string;
-    threadId: string | undefined;
-  }
-
-  interface ChatQueue {
-    processing: boolean;
-    queue: QueuedMessage[];
-  }
-
-  const chatQueues: Map<string, ChatQueue> = new Map();
+  /** 当前正在处理的 chatKey（用于排队提示） */
+  const processingKeys: Set<string> = new Set();
 
   // ─── 注册 CLI 标志 ────────────────────────────────────
 
@@ -228,13 +207,8 @@ export default function (pi: ExtensionAPI) {
     type: "string",
     default: "",
   });
-  pi.registerFlag("feishu-user-name-cache-path", {
-    description: "用户名缓存文件路径",
-    type: "string",
-    default: "",
-  });
-  pi.registerFlag("feishu-session-map-path", {
-    description: "Session 映射文件路径",
+  pi.registerFlag("feishu-data-path", {
+    description: "数据文件目录路径（默认 .pi/agent/feishu-data）",
     type: "string",
     default: "",
   });
@@ -258,8 +232,7 @@ export default function (pi: ExtensionAPI) {
       verificationToken: "feishu-verification-token",
       groupMentionOnly: "feishu-group-mention-only",
       messageFields: "feishu-message-fields",
-      userNameCachePath: "feishu-user-name-cache-path",
-      sessionMapPath: "feishu-session-map-path",
+      feishuDataPath: "feishu-data-path",
     };
     const overrides: Partial<FeishuConfig> = {};
     for (const [key, flag] of Object.entries(flagMap)) {
@@ -301,7 +274,7 @@ export default function (pi: ExtensionAPI) {
     }
   }
 
-  // ─── 处理飞书入站消息 → 排队或直接处理 ────────────────
+  // ─── 处理飞书入站消息 ──────────────────────────────
 
   async function handleFeishuMessage(
     chatId: string,
@@ -323,78 +296,103 @@ export default function (pi: ExtensionAPI) {
       return;
     }
 
-    // ── 入队 ──
-    const queue = chatQueues.get(chatKey) ?? { processing: false, queue: [] };
-    chatQueues.set(chatKey, queue);
-
-    queue.queue.push({ chatId, msgId, text: content, resources, chatType, senderOpenId, threadId });
-
-    if (queue.processing) {
-      const pos = queue.queue.length;
-      await client?.sendMessage(chatId, `已排队 (前面还有 ${pos - 1} 条)`, msgId);
-      flashStatus(`飞书: 📥 排队中 (${pos})`);
-      return;
+    // 如果该 chatKey 正在处理中，显示排队提示
+    if (processingKeys.has(chatKey)) {
+      await client?.sendMessage(chatId, "正在处理上一条消息，请稍候…", msgId);
+      flashStatus("飞书: 📥 排队中");
     }
 
-    await dequeueAndProcess(chatKey);
+    // 直接处理（ConversationManager 内部用 Promise 链自动排队）
+    await processMessage(chatKey, chatId, msgId, content, chatType, resources, senderOpenId, threadId);
   }
 
-  /** 从队列取出下一条消息并开始处理 */
-  async function dequeueAndProcess(chatKey: string): Promise<void> {
-    const queue = chatQueues.get(chatKey);
-    if (!queue || queue.queue.length === 0) {
-      if (queue) queue.processing = false;
-      return;
-    }
+  /** 处理一条消息：下载媒体 → typing → prompt → 回复 → 清理 */
+  async function processMessage(
+    chatKey: string,
+    chatId: string,
+    msgId: string,
+    text: string,
+    chatType: "p2p" | "group",
+    resources: InboundResource[],
+    senderOpenId: string,
+    threadId: string | undefined,
+  ): Promise<void> {
+    processingKeys.add(chatKey);
 
-    queue.processing = true;
-    const item = queue.queue.shift()!;
+    try {
+      flashStatus(`飞书: 📩 ${text.substring(0, 20)}${text.length > 20 ? "..." : ""}`);
 
-    flashStatus(`飞书: 📩 ${item.text.substring(0, 20)}${item.text.length > 20 ? "..." : ""}`);
-
-    // 下载入站媒体
-    let resourceDescription = "";
-    for (const res of item.resources) {
-      const localPath = await client!.downloadResource(item.msgId, res.fileKey, res.type, res.fileName);
-      if (localPath) {
-        const typeLabel =
-          res.type === "image" ? "图片" :
-          res.type === "audio" ? "语音" :
-          res.type === "video" ? "视频" : "文件";
-        resourceDescription += `\n[收到${typeLabel}: ${localPath}]`;
+      // 下载入站媒体
+      let resourceDescription = "";
+      for (const res of resources) {
+        if (!client) break;
+        const localPath = await client.downloadResource(msgId, res.fileKey, res.type, res.fileName);
+        if (localPath) {
+          const typeLabel =
+            res.type === "image" ? "图片" :
+            res.type === "audio" ? "语音" :
+            res.type === "video" ? "视频" : "文件";
+          resourceDescription += `\n[收到${typeLabel}: ${localPath}]`;
+        }
       }
+
+      // 初始化聊天状态（用于工具进度卡片）
+      chatStates.set(chatKey, {
+        chatId,
+        chatKey,
+        userMsgId: msgId,
+        progressMsgId: null,
+        progressCreating: false,
+        toolEntries: [],
+      });
+
+      if (!client) {
+        console.warn("[Feishu] processMessage: client is null, skipping");
+        return;
+      }
+
+      await client.startTyping(chatId, msgId);
+
+      const meta: FeishuSessionMeta = { chatId, chatKey, chatType, threadId, senderOpenId };
+      const fullContent = text + (resourceDescription ? "\n" + resourceDescription : "");
+
+      // ConversationManager.prompt() 内部用 Promise 链排队，
+      // 同 chatKey 的消息自动串行，await 等待完整处理结束
+      await conversationManager.prompt(chatKey, fullContent, meta, async (reply) => {
+        // session.prompt() 完成后，提取 assistant 回复
+        if (!client) return;
+        const processed = downgradeHeadings(reply);
+        const state = chatStates.get(chatKey);
+
+        if (state?.progressMsgId) {
+          // 有进度卡片 → 更新为最终结果（不再发新消息）
+          const finalCard = FeishuClient.buildFinalCard(processed);
+          await client.updateCard(state.progressMsgId, finalCard).catch(() => {});
+        } else {
+          // 没有进度卡片 → 退化为普通消息
+          const chunks = chunkText(processed, MAX_TEXT_CHUNK);
+          for (const chunk of chunks) {
+            await client.sendMessage(chatId, chunk, msgId);
+          }
+        }
+        flashStatus(`飞书: 📤 推送中 (${reply.length}字)`);
+      });
+
+      // 清理
+      await client.stopTyping(chatId, true);
+      chatStates.delete(chatKey);
+      flashStatus("飞书: ✅ 完成");
+    } catch (err: any) {
+      console.warn("[Feishu] processMessage error:", err);
+      if (client) {
+        await client.sendMessage(chatId, `处理出错: ${err?.message || err}`, msgId);
+        await client.stopTyping(chatId, false);
+      }
+      chatStates.delete(chatKey);
+      flashStatus("飞书: ⚠️ 错误");
+    } finally {
+      processingKeys.delete(chatKey);
     }
-
-    // 初始化聊天状态
-    chatStates.set(chatKey, {
-      chatId: item.chatId,
-      chatKey,
-      userMsgId: item.msgId,
-      progressMsgId: null,
-      progressCreating: false,
-      toolEntries: [],
-    });
-
-    if (!client) {
-      console.warn("[Feishu] dequeueAndProcess: client is null, skipping");
-      queue.processing = false;
-      return;
-    }
-    await client.startTyping(item.chatId, item.msgId);
-
-    // 通过 ConversationManager 发送到对应的 session
-    const meta: FeishuSessionMeta = {
-      chatId: item.chatId,
-      chatKey,
-      chatType: item.chatType,
-      threadId: item.threadId,
-      senderOpenId: item.senderOpenId,
-    };
-    const fullContent = item.text + (resourceDescription ? "\n" + resourceDescription : "");
-    // await 确保错误被捕获，不变成 unhandled rejection
-    conversationManager.prompt(chatKey, fullContent, meta).catch((err: any) => {
-      console.warn("[Feishu] prompt error:", err);
-    });
   }
 
   // ─── 斜杠命令处理 ──────────────────────────────────────
@@ -407,15 +405,11 @@ export default function (pi: ExtensionAPI) {
       case "/new": {
         await conversationManager.resetChat(chatKey);
         const state = chatStates.get(chatKey);
-        const queue = chatQueues.get(chatKey);
         if (state) {
           client?.stopTyping(chatId, false).catch(() => {});
           chatStates.delete(chatKey);
         }
-        if (queue) {
-          queue.queue = [];
-          queue.processing = false;
-        }
+        processingKeys.delete(chatKey);
         if (ctxRef && !ctxRef.isIdle()) {
           ctxRef.abort();
         }
@@ -430,21 +424,14 @@ export default function (pi: ExtensionAPI) {
 
       case "/stop": {
         const state = chatStates.get(chatKey);
-        const queue = chatQueues.get(chatKey);
-        const clearedCount = queue?.queue.length ?? 0;
         if (state) {
           client?.stopTyping(chatId, false).catch(() => {});
           chatStates.delete(chatKey);
         }
-        if (queue) {
-          queue.queue = [];
-          queue.processing = false;
-        }
+        processingKeys.delete(chatKey);
         if (ctxRef && !ctxRef.isIdle()) {
           ctxRef.abort();
-          await client?.sendMessage(chatId, "已中断当前处理，队列已清空。", msgId);
-        } else if (clearedCount > 0) {
-          await client?.sendMessage(chatId, `已清空 ${clearedCount} 条排队消息。`, msgId);
+          await client?.sendMessage(chatId, "已中断当前处理。", msgId);
         } else {
           await client?.sendMessage(chatId, "当前没有正在处理的任务。", msgId);
         }
@@ -452,16 +439,12 @@ export default function (pi: ExtensionAPI) {
       }
 
       case "/queue": {
-        const queue = chatQueues.get(chatKey);
         const state = chatStates.get(chatKey);
-        const count = queue?.queue.length ?? 0;
-        const idle = ctxRef?.isIdle() ?? true;
-        if (!state && count === 0) {
+        const processing = processingKeys.has(chatKey);
+        if (!state && !processing) {
           await client?.sendMessage(chatId, "队列为空，当前空闲。", msgId);
         } else {
-          let reply = idle ? "状态: 空闲" : "状态: 处理中";
-          if (count > 0) reply += `\n排队中: ${count} 条消息`;
-          await client?.sendMessage(chatId, reply, msgId);
+          await client?.sendMessage(chatId, processing ? "状态: 处理中" : "状态: 空闲", msgId);
         }
         break;
       }
@@ -479,13 +462,13 @@ export default function (pi: ExtensionAPI) {
       case "/status": {
         const status = client?.getStatus() ?? "未启动";
         const ctxUsage = ctxRef?.getContextUsage();
-        const queue = chatQueues.get(chatKey);
+        const processing = processingKeys.has(chatKey);
         let reply = `Pi 状态:\n- 飞书连接: ${status}\n- App ID: ${config.appId ? "****" + config.appId.slice(-4) : "未设置"}`;
         if (ctxUsage && ctxUsage.tokens !== null) {
           reply += `\n- 上下文: ${ctxUsage.tokens}/${ctxUsage.contextWindow} tokens (${ctxUsage.percent ?? "?"}%)`;
         }
-        if (queue && queue.queue.length > 0) {
-          reply += `\n- 排队: ${queue.queue.length} 条`;
+        if (processing) {
+          reply += `\n- 当前: 处理中`;
         }
         await client?.sendMessage(chatId, reply, msgId);
         break;
@@ -571,7 +554,7 @@ export default function (pi: ExtensionAPI) {
     updateProgressCard(state);
   });
 
-  // ─── turn_end → 发送中间/最终文本 ─────────────────────
+  // ─── turn_end → 仅处理 LLM 错误（回复已由 ConversationManager 回调处理）
 
   pi.on("turn_end", (event: TurnEndEvent) => {
     if (!client || client.getStatus() !== "connected") return;
@@ -581,65 +564,18 @@ export default function (pi: ExtensionAPI) {
     const message = event.message;
     if (!message || message.role !== "assistant") return;
 
+    // 仅报告 LLM 错误；正常回复由 ConversationManager 的 onReply 回调发送
     if (message.stopReason === "error") {
       const errMsg = message.errorMessage ?? "LLM 返回了未知错误";
       client.sendMessage(state.chatId, `LLM 错误: ${errMsg}`, state.userMsgId).catch(() => {});
-      client.stopTyping(state.chatId, false).catch(() => {});
       flashStatus("飞书: ⚠️ LLM 错误");
-      return;
     }
-
-    const textContent = extractTextFromMessage(message);
-    if (!textContent) return;
-
-    const processed = downgradeHeadings(textContent);
-    const hasToolCalls = message.content?.some((block: any) => block.type === "toolCall");
-
-    // 始终 reply 到用户消息（除非 userMsgId 为空）
-    const replyTo = state.userMsgId || undefined;
-    const chunks = chunkText(processed, MAX_TEXT_CHUNK);
-    for (const chunk of chunks) {
-      client.sendMessage(state.chatId, chunk, replyTo);
-    }
-
-    flashStatus(`飞书: 📤 推送中 (${textContent.length}字)`);
   });
 
-  // ─── agent_end → 清理 + 处理下一条排队消息 ──────────
-
-  pi.on("agent_end", (_event: AgentEndEvent) => {
-    if (!client || client.getStatus() !== "connected") return;
-    const state = findActiveState();
-    if (!state) return;
-
-    const { chatId, chatKey } = state;
-
-    client.stopTyping(chatId, true).catch(() => {});
-    chatStates.delete(chatKey);
-
-    const queue = chatQueues.get(chatKey);
-    if (queue) queue.processing = false;
-    flushAllQueues();
-    flashStatus("飞书: ✅ 完成");
-  });
-
-  // ─── Pi 空闲时刷新所有队列 ─────────────────────────────
-
-  function flushAllQueues(): void {
-    if (!client || client.getStatus() !== "connected") return;
-    if (ctxRef && !ctxRef.isIdle()) return;
-
-    for (const [chatKey, queue] of chatQueues) {
-      if (!queue.processing && queue.queue.length > 0) {
-        dequeueAndProcess(chatKey).catch(() => {
-          queue.processing = false;
-        });
-      }
-    }
-  }
+  // ─── session_compact → 无需额外操作（Promise 链自动管理）
 
   pi.on("session_compact", async () => {
-    setTimeout(() => flushAllQueues(), 500);
+    // no-op: ConversationManager 的 Promise 链无需刷新
   });
 
   // ═══════════════════════════════════════════════════════
@@ -1215,7 +1151,7 @@ export default function (pi: ExtensionAPI) {
     ctxRef = ctx;
     if (!feishuStarted) {
       feishuStarted = true;
-      conversationManager = new ConversationManager(process.cwd(), config.sessionMapPath);
+      conversationManager = new ConversationManager(process.cwd(), config.feishuDataPath);
       updateStatus(ctx, "disconnected");
 
       try {
@@ -1226,16 +1162,12 @@ export default function (pi: ExtensionAPI) {
         }
       }
     }
-
-    flushAllQueues();
   });
 
   pi.on("session_shutdown", async () => {
-    // 注意：不 disconnect client！session 结束不等于飞书 bot 需要下线
-    // disconnect 会导致下一个 session_start 重新连接，期间消息会丢失
-    // FeishuClient 独立于 Pi session 生命周期运行
+    // 不 disconnect client！FeishuClient 独立于 Pi session 生命周期运行
     chatStates.clear();
-    chatQueues.clear();
+    processingKeys.clear();
   });
 
   // ─── 工具函数 ────────────────────────────────────────

@@ -1,13 +1,16 @@
 /**
  * conversation-manager.ts — 每个飞书聊天对应独立的 Pi session
  *
- * 支持私聊/群聊/话题各自独立 session，映射关系持久化到文件。
- * 参考 pi-feishu-lark 的 ConversationManager，适配 pi-feishu 架构。
+ * 参考 pi-feishu-lark 的 ConversationManager，使用 Promise 链队列确保
+ * 同一 chatKey 的消息串行处理，自动 await session.prompt() 并提取回复。
+ *
+ * 所有数据文件统一存储在 feishu-data 目录：
+ *   - session-map.json  — chatKey → sessionFile 映射
+ *   - user-names.json   — open_id → 用户昵称缓存
  */
 
 import { readFileSync, writeFileSync, existsSync, mkdirSync } from "node:fs";
-import { join, dirname } from "node:path";
-import { homedir } from "node:os";
+import { join } from "node:path";
 import {
   AuthStorage,
   createAgentSession,
@@ -16,6 +19,8 @@ import {
   ModelRegistry,
   SessionManager,
 } from "@earendil-works/pi-coding-agent";
+import type { AgentSession } from "@earendil-works/pi-coding-agent";
+import { UserNameCache } from "./user-name-cache.js";
 
 // ─── 日志 ─────────────────────────────────────────────
 
@@ -43,39 +48,60 @@ export interface SessionInfo {
   meta: FeishuSessionMeta;
 }
 
-// ─── Constants ────────────────────────────────────────
-
-export const DEFAULT_MAP_PATH = join(homedir(), ".pi", "agent", "feishu-session-map.json");
+interface PersistedState {
+  sessions: Record<string, string>;
+}
 
 // ─── ConversationManager ──────────────────────────────
 
 export class ConversationManager {
-  /** chatKey → { sessionFile, meta } 映射（持久化） */
-  private readonly sessionMap: Map<string, FeishuSessionMeta & { sessionFile: string }> = new Map();
-  /** chatKey → AgentSession 缓存（内存，可重建） */
-  private readonly sessionCache: Map<string, any> = new Map();
-  /** 当前活跃的 chatKey（用于事件路由） */
+  /** chatKey → AgentSession promise（惰性创建，缓存复用） */
+  private readonly sessions = new Map<string, Promise<AgentSession>>();
+  /** chatKey → 当前处理链的尾 Promise（实现串行队列） */
+  private readonly queues = new Map<string, Promise<void>>();
+  /** 当前活跃的 chatKey（供工具事件路由使用） */
   private activeChatKey: string | null = null;
 
-  private readonly mapFilePath: string;
+  private readonly authStorage: AuthStorage;
+  private readonly modelRegistry: ModelRegistry;
+  private readonly userNameCache: UserNameCache;
+  private state: PersistedState;
+  private readonly dataDir: string;
+  private readonly statePath: string;
 
   constructor(
     private readonly cwd: string,
-    mapFilePath?: string,
+    dataDir?: string,
   ) {
-    this.mapFilePath = mapFilePath || DEFAULT_MAP_PATH;
-    this.loadMap();
-  }
+    this.dataDir = dataDir || join(cwd, ".pi", "agent", "feishu-data");
+    mkdirSync(this.dataDir, { recursive: true });
+    this.statePath = join(this.dataDir, "session-map.json");
 
-  /** 获取当前使用的映射文件路径 */
-  getMapFilePath(): string {
-    return this.mapFilePath;
+    this.authStorage = AuthStorage.create();
+    this.modelRegistry = ModelRegistry.create(this.authStorage);
+    this.userNameCache = new UserNameCache(join(this.dataDir, "user-names.json"));
+    this.userNameCache.load();
+    this.state = this.loadState();
   }
 
   // ─── 公开 API ─────────────────────────────────────
 
+  /** 获取数据目录路径 */
+  getDataDir(): string {
+    return this.dataDir;
+  }
+
+  /** 获取用户名缓存（供 FeishuClient 使用） */
+  getUserNameCache(): UserNameCache {
+    return this.userNameCache;
+  }
+
   /**
    * 生成 chatKey。
+   *
+   *   私聊       → p2p:{senderOpenId}
+   *   群聊       → group:{chatId}
+   *   群聊话题   → group:{chatId}:thread:{threadId}
    */
   static makeChatKey(chatType: "p2p" | "group", chatId: string, senderOpenId?: string, threadId?: string): string {
     if (chatType === "p2p") {
@@ -89,27 +115,46 @@ export class ConversationManager {
 
   /**
    * 发送消息到指定聊天的 session。
-   * 如果该聊天还没有 session 则自动创建。
+   *
+   * 使用 Promise 链队列：同一 chatKey 的消息严格串行，
+   * 上一条的 session.prompt() 完整执行完（含 LLM 调用和工具执行）后才处理下一条。
+   *
+   * @param key       chatKey
+   * @param text      用户消息文本
+   * @param meta      聊天元数据
+   * @param onReply   回复回调，session.prompt() 完成后传入提取的 assistant 文本
    */
-  async prompt(chatKey: string, text: string, meta: FeishuSessionMeta): Promise<void> {
-    this.activeChatKey = chatKey;
+  async prompt(
+    key: string,
+    text: string,
+    meta: FeishuSessionMeta,
+    onReply: (text: string) => Promise<void>,
+  ): Promise<void> {
+    this.activeChatKey = key;
 
-    // 持久化元数据
-    this.ensureMapEntry(chatKey, meta);
+    // 确保元数据已记录
+    this.ensureStateEntry(key);
 
-    // 获取或创建 session
-    const session = await this.getOrCreateSession(chatKey, meta);
-    if (!session) {
-      _warn(`No session for ${chatKey}, skipping`);
-      return;
-    }
+    // Promise 链：接在上一条消息的处理 Promise 之后
+    const previous = this.queues.get(key) || Promise.resolve();
+    const next = previous.then(async () => {
+      const session = await this.getOrCreateSession(key, meta);
+      try {
+        await session.prompt(text);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        _warn(`session.prompt failed for ${key}: ${msg}`);
+      }
+      const reply = extractLastAssistantText(session);
+      await onReply(reply || "No response.");
+    }).catch(async (err) => {
+      const msg = err instanceof Error ? err.message : String(err);
+      _warn(`prompt error for ${key}: ${msg}`);
+      await onReply(`Pi error: ${msg}`);
+    });
 
-    // 发送消息（await 确保异常能被捕获，不变成 unhandled rejection）
-    try {
-      await session.prompt(text);
-    } catch (err) {
-      _warn(`session.prompt failed for ${chatKey}: ${err}`);
-    }
+    this.queues.set(key, next);
+    await next;
   }
 
   /** 获取当前活跃的 chatKey */
@@ -124,206 +169,166 @@ export class ConversationManager {
 
   /** 根据 chatKey 获取 meta */
   getMeta(chatKey: string): FeishuSessionMeta | undefined {
-    const entry = this.sessionMap.get(chatKey);
-    if (entry) {
-      return {
-        chatId: entry.chatId,
-        chatKey,
-        chatType: entry.chatType,
-        threadId: entry.threadId,
-        senderOpenId: entry.senderOpenId,
-      };
+    const sessionFile = this.state.sessions[chatKey];
+    if (!sessionFile) return undefined;
+    // 从 sessionFile 反向推断元数据
+    const parts = chatKey.split(":");
+    if (parts[0] === "p2p") {
+      return { chatId: "", chatKey, chatType: "p2p", senderOpenId: parts[1] };
     }
-    return undefined;
+    const chatType: "group" = "group";
+    const chatId = parts[1];
+    const threadId = parts.length > 3 ? parts.slice(2).join(":") : undefined;
+    return { chatId, chatKey, chatType, threadId };
   }
 
   /** 获取所有 session 映射信息 */
   getAllSessions(): SessionInfo[] {
     const result: SessionInfo[] = [];
-    for (const [chatKey, entry] of this.sessionMap) {
-      result.push({
-        chatKey,
-        sessionFile: entry.sessionFile,
-        meta: {
-          chatId: entry.chatId,
-          chatKey,
-          chatType: entry.chatType,
-          threadId: entry.threadId,
-          senderOpenId: entry.senderOpenId,
-        },
-      });
+    for (const [chatKey, sessionFile] of Object.entries(this.state.sessions)) {
+      const meta = this.getMeta(chatKey);
+      if (!meta) continue;
+      result.push({ chatKey, sessionFile, meta });
     }
     return result;
   }
 
   /** 重置指定聊天（/new 命令） */
   async resetChat(chatKey: string): Promise<void> {
-    const cached = this.sessionCache.get(chatKey);
-    if (cached) {
-      try { (await cached).dispose(); } catch {}
-    }
-    this.sessionCache.delete(chatKey);
-    this.sessionMap.delete(chatKey);
-    this.persistMap();
+    // 等当前队列处理完
+    const previous = this.queues.get(chatKey) || Promise.resolve();
+    const next = previous.then(async () => {
+      const cached = this.sessions.get(chatKey);
+      if (cached) {
+        try { (await cached).dispose(); } catch {}
+      }
+      this.sessions.delete(chatKey);
+      delete this.state.sessions[chatKey];
+      this.persistState();
+    });
+    this.queues.set(chatKey, next);
+    await next;
   }
 
-  // ─── 内部方法 ─────────────────────────────────────
+  // ─── 内部：Session 管理 ───────────────────────────
 
-  private async getOrCreateSession(chatKey: string, meta: FeishuSessionMeta): Promise<any> {
-    // 先查缓存
-    const cached = this.sessionCache.get(chatKey);
-    if (cached) {
-      try {
-        return await cached;
-      } catch {
-        this.sessionCache.delete(chatKey);
-      }
-    }
+  private async getOrCreateSession(key: string, meta: FeishuSessionMeta): Promise<AgentSession> {
+    const cached = this.sessions.get(key);
+    if (cached) return cached;
 
-    // 创建 session
-    const promise = this.createSession(chatKey, meta);
-    this.sessionCache.set(chatKey, promise);
-    const session = await promise;
+    const created = this.createSession(key, meta);
+    this.sessions.set(key, created);
+    return created;
+  }
 
-    // 写入元数据到 Pi session 文件
+  private async createSession(key: string, meta: FeishuSessionMeta): Promise<AgentSession> {
+    const existingFile = this.state.sessions[key];
+
     try {
-      session.sessionManager?.appendCustomEntry?.("feishu_meta", {
-        chatKey,
-        chatId: meta.chatId,
-        chatType: meta.chatType,
-        threadId: meta.threadId,
-        senderOpenId: meta.senderOpenId,
+      const sessionManager = existingFile && existsSync(existingFile)
+        ? SessionManager.open(existingFile, undefined, this.cwd)
+        : SessionManager.create(this.cwd);
+
+      const loader = new DefaultResourceLoader({
+        cwd: this.cwd,
+        agentDir: getAgentDir(),
       });
-    } catch (err) {
-      _warn(`Failed to appendCustomEntry: ${err}`);
-    }
 
-    return session;
-  }
-
-  private async createSession(chatKey: string, meta: FeishuSessionMeta): Promise<any> {
-    const entry = this.sessionMap.get(chatKey);
-
-    try {
-      let sessionManager: SessionManager | undefined;
-
-      if (entry?.sessionFile && existsSync(entry.sessionFile)) {
-        // 恢复已有 session
-        sessionManager = SessionManager.open(entry.sessionFile, undefined, this.cwd);
-      } else {
-        // 创建新 session
-        sessionManager = SessionManager.create(this.cwd);
+      // 避免递归加载扩展
+      const prevChildEnv = process.env["PI_CHILD_SESSION"];
+      process.env["PI_CHILD_SESSION"] = "1";
+      try {
+        await loader.reload();
+      } finally {
+        if (prevChildEnv === undefined) delete process.env["PI_CHILD_SESSION"];
+        else process.env["PI_CHILD_SESSION"] = prevChildEnv;
       }
-
-      const authStorage = AuthStorage.create();
-      const modelRegistry = ModelRegistry.create(authStorage);
-      const loader = new DefaultResourceLoader({ cwd: this.cwd, agentDir: getAgentDir() });
-      await loader.reload();
 
       const { session } = await createAgentSession({
         cwd: this.cwd,
         agentDir: getAgentDir(),
-        authStorage,
-        modelRegistry,
+        authStorage: this.authStorage,
+        modelRegistry: this.modelRegistry,
         sessionManager,
         resourceLoader: loader,
       });
 
       await session.bindExtensions({});
 
-      // 更新映射文件的 sessionFile
-      if (session.sessionFile) {
-        const current = this.sessionMap.get(chatKey);
-        if (current) {
-          current.sessionFile = session.sessionFile;
-        } else {
-          this.sessionMap.set(chatKey, {
-            chatId: meta.chatId,
-            chatKey,
-            chatType: meta.chatType,
-            threadId: meta.threadId,
-            senderOpenId: meta.senderOpenId,
-            sessionFile: session.sessionFile,
-          });
-        }
-        this.persistMap();
+      // 持久化 session 文件路径
+      if (session.sessionFile && this.state.sessions[key] !== session.sessionFile) {
+        this.state.sessions[key] = session.sessionFile;
+        this.persistState();
       }
 
-      _log(`Session created/restored for ${chatKey}: ${session.sessionId}`);
+      // 写入飞书元数据到 session 文件
+      try {
+        session.sessionManager?.appendCustomEntry?.("feishu_meta", {
+          chatKey: key,
+          chatId: meta.chatId,
+          chatType: meta.chatType,
+          threadId: meta.threadId,
+          senderOpenId: meta.senderOpenId,
+        });
+      } catch (err) {
+        _warn(`Failed to appendCustomEntry: ${err}`);
+      }
 
-      // 订阅事件以跟踪活跃状态
-      // 注意：这里不清空 activeChatKey，让 pi.on("agent_end") 全局事件处理
-      session.subscribe((event: any) => {
-        if (event.type === "turn_end") {
-          this.activeChatKey = chatKey;
-        }
-      });
-
+      _log(`Session created/restored for ${key}: ${session.sessionId}`);
       return session;
     } catch (err) {
-      _warn(`Failed to create session for ${chatKey}: ${err}`);
+      _warn(`Failed to create session for ${key}: ${err}`);
       throw err;
     }
   }
 
-  // ─── 持久化 ───────────────────────────────────────
+  // ─── 内部：持久化 ─────────────────────────────────
 
-  private ensureMapEntry(chatKey: string, meta: FeishuSessionMeta): void {
-    if (this.sessionMap.has(chatKey)) return;
-    this.sessionMap.set(chatKey, {
-      chatId: meta.chatId,
-      chatKey,
-      chatType: meta.chatType,
-      threadId: meta.threadId,
-      senderOpenId: meta.senderOpenId,
-      sessionFile: "",
-    });
-    this.persistMap();
+  private ensureStateEntry(key: string): void {
+    if (this.state.sessions[key] !== undefined) return;
+    this.state.sessions[key] = "";
+    this.persistState();
   }
 
-  private loadMap(): void {
+  private loadState(): PersistedState {
     try {
-      if (existsSync(this.mapFilePath)) {
-        const raw = readFileSync(this.mapFilePath, "utf-8");
+      if (existsSync(this.statePath)) {
+        const raw = readFileSync(this.statePath, "utf-8");
         const data = JSON.parse(raw);
-        if (data && typeof data === "object") {
-          for (const [key, val] of Object.entries(data)) {
-            const entry = val as any;
-            if (entry?.chatId && entry?.chatType) {
-              this.sessionMap.set(key, {
-                chatId: entry.chatId,
-                chatKey: key,
-                chatType: entry.chatType,
-                threadId: entry.threadId,
-                senderOpenId: entry.senderOpenId,
-                sessionFile: entry.sessionFile || "",
-              });
-            }
-          }
+        if (data && typeof data.sessions === "object" && !Array.isArray(data.sessions)) {
+          _log(`Loaded session map from ${this.statePath}`);
+          return { sessions: data.sessions as Record<string, string> };
         }
-        _log(`Loaded ${this.sessionMap.size} session mappings from ${this.mapFilePath}`);
       }
     } catch (err) {
       _warn(`Failed to load session map: ${err}`);
     }
+    return { sessions: {} };
   }
 
-  private persistMap(): void {
+  private persistState(): void {
     try {
-      mkdirSync(dirname(this.mapFilePath), { recursive: true });
-      const obj: Record<string, any> = {};
-      for (const [key, entry] of this.sessionMap) {
-        obj[key] = {
-          chatId: entry.chatId,
-          chatType: entry.chatType,
-          threadId: entry.threadId,
-          senderOpenId: entry.senderOpenId,
-          sessionFile: entry.sessionFile,
-        };
-      }
-      writeFileSync(this.mapFilePath, JSON.stringify(obj, null, 2), "utf-8");
+      writeFileSync(this.statePath, JSON.stringify(this.state, null, 2), "utf-8");
     } catch (err) {
       _warn(`Failed to persist session map: ${err}`);
     }
   }
+}
+
+// ─── 工具函数 ───────────────────────────────────────
+
+function extractLastAssistantText(session: AgentSession): string {
+  const messages = [...(session.messages || [])].reverse();
+  for (const msg of messages as any[]) {
+    if (msg.role !== "assistant") continue;
+    const content = msg.content;
+    if (typeof content === "string") return content.trim();
+    if (Array.isArray(content)) {
+      return content
+        .map((p: any) => (p?.type === "text" ? p.text : ""))
+        .join("")
+        .trim();
+    }
+  }
+  return "";
 }

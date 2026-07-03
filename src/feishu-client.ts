@@ -135,8 +135,10 @@ export class FeishuClient {
       mkdirSync(MEDIA_TEMP_DIR, { recursive: true });
     }
 
-    // 初始化用户名缓存
-    const cachePath = config.userNameCachePath || join(homedir(), ".pi", "agent", "feishu-user-names.json");
+    // 初始化用户名缓存（默认存到 feishu-data 目录下）
+    const cachePath = config.feishuDataPath
+      ? join(config.feishuDataPath, "user-names.json")
+      : join(process.cwd(), ".pi", "agent", "feishu-data", "user-names.json");
     this.userNameCache = new UserNameCache(cachePath);
     this.userNameCache.load();
   }

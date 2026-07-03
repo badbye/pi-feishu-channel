@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
-import { unlinkSync, mkdirSync, existsSync, writeFileSync, rmSync } from "node:fs";
+import { unlinkSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ConversationManager } from "./conversation-manager.js";
@@ -7,15 +7,15 @@ import type { FeishuSessionMeta } from "./conversation-manager.js";
 
 describe("ConversationManager", () => {
   const tmpDir = join(tmpdir(), `feishu-cm-test-${Date.now()}`);
-  const mapFile = join(tmpDir, "session-map.json");
+  const dataDir = join(tmpDir, "feishu-data");
+  const statePath = join(dataDir, "session-map.json");
 
   beforeEach(() => {
-    try { mkdirSync(tmpDir, { recursive: true }); } catch {}
-    try { unlinkSync(mapFile); } catch {}
+    try { mkdirSync(dataDir, { recursive: true }); } catch {}
+    try { unlinkSync(statePath); } catch {}
   });
 
   afterEach(() => {
-    try { unlinkSync(mapFile); } catch {}
     try { rmSync(tmpDir, { recursive: true, force: true }); } catch {}
   });
 
@@ -38,37 +38,27 @@ describe("ConversationManager", () => {
   });
 
   describe("persistence", () => {
-    it("should start empty when no file exists", () => {
-      const cm = new ConversationManager("/tmp", mapFile);
+    it("should start empty when no state file exists", () => {
+      const cm = new ConversationManager(tmpDir, dataDir);
       expect(cm.getAllSessions()).toHaveLength(0);
     });
 
-    it("should load existing map from file", () => {
-      // Write a pre-existing map
+    it("should load existing session map from state file", () => {
       const data = JSON.stringify({
-        "p2p:ou_alice": {
-          chatId: "oc_xxx",
-          chatType: "p2p",
-          sessionFile: "/tmp/ses_1.jsonl",
-        },
-        "group:oc_group": {
-          chatId: "oc_group",
-          chatType: "group",
-          threadId: undefined,
-          senderOpenId: undefined,
-          sessionFile: "/tmp/ses_2.jsonl",
+        sessions: {
+          "p2p:ou_alice": "/tmp/ses_1.jsonl",
+          "group:oc_group": "/tmp/ses_2.jsonl",
         },
       });
-      writeFileSync(mapFile, data, "utf-8");
+      writeFileSync(statePath, data, "utf-8");
 
-      const cm = new ConversationManager("/tmp", mapFile);
+      const cm = new ConversationManager(tmpDir, dataDir);
       const sessions = cm.getAllSessions();
       expect(sessions).toHaveLength(2);
 
       const p2p = sessions.find((s) => s.chatKey === "p2p:ou_alice");
       expect(p2p).toBeDefined();
       expect(p2p!.meta.chatType).toBe("p2p");
-      expect(p2p!.meta.chatId).toBe("oc_xxx");
       expect(p2p!.sessionFile).toBe("/tmp/ses_1.jsonl");
 
       const group = sessions.find((s) => s.chatKey === "group:oc_group");
@@ -77,40 +67,32 @@ describe("ConversationManager", () => {
     });
 
     it("should handle corrupt JSON gracefully", () => {
-      writeFileSync(mapFile, "corrupt{json", "utf-8");
-      const cm = new ConversationManager("/tmp", mapFile);
+      writeFileSync(statePath, "corrupt{json", "utf-8");
+      const cm = new ConversationManager(tmpDir, dataDir);
       expect(cm.getAllSessions()).toHaveLength(0);
     });
 
-    it("should get correct map file path", () => {
-      const cm = new ConversationManager("/tmp", mapFile);
-      expect(cm.getMapFilePath()).toBe(mapFile);
+    it("should return data directory path", () => {
+      const cm = new ConversationManager(tmpDir, dataDir);
+      expect(cm.getDataDir()).toBe(dataDir);
     });
 
     it("should use default path when none provided", () => {
-      const cm = new ConversationManager("/tmp");
-      expect(cm.getMapFilePath()).toContain(".pi/agent/feishu-session-map.json");
+      const cm = new ConversationManager(tmpDir);
+      expect(cm.getDataDir()).toContain(".pi/agent/feishu-data");
     });
   });
 
   describe("getMeta", () => {
     it("should return undefined for unknown key", () => {
-      const cm = new ConversationManager("/tmp", mapFile);
+      const cm = new ConversationManager(tmpDir, dataDir);
       expect(cm.getMeta("unknown")).toBeUndefined();
-    });
-
-    it("should return meta after ensureMapEntry via prompt", () => {
-      const cm = new ConversationManager("/tmp", mapFile);
-      // We can't actually call prompt() without a real Pi agent, but we test getMeta indirectly
-      // The meta is set via conversationManager.prompt which needs real SDK.
-      // For now, test that getAllSessions works.
-      expect(cm.getAllSessions()).toHaveLength(0);
     });
   });
 
   describe("getAllSessions", () => {
     it("should be empty initially", () => {
-      const cm = new ConversationManager("/tmp", mapFile);
+      const cm = new ConversationManager(tmpDir, dataDir);
       expect(cm.getAllSessions()).toEqual([]);
     });
   });

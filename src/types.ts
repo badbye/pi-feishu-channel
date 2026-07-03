@@ -31,10 +31,12 @@ export interface FeishuConfig {
    *       "thread_id", "create_time", "mentions", "sender_open_id", "sender_name"]
    */
   messageFields?: string[];
-  /** 用户名缓存文件路径（可选，默认 ~/.pi/agent/feishu-user-names.json） */
-  userNameCachePath?: string;
-  /** Session 映射文件路径（可选，默认 ~/.pi/agent/feishu-session-map.json） */
-  sessionMapPath?: string;
+  /**
+   * 数据文件目录路径。
+   * 统一存放 session-map.json、user-names.json 等持久化数据。
+   * 默认：项目主目录的 .pi/agent/feishu-data
+   */
+  feishuDataPath?: string;
 }
 
 /** 桥接服务状态 */
@@ -49,6 +51,5 @@ export interface FeishuSettingsSection {
   verificationToken?: string;
   groupMentionOnly?: boolean;
   messageFields?: string[];
-  userNameCachePath?: string;
-  sessionMapPath?: string;
+  feishuDataPath?: string;
 }
