@@ -1,7 +1,7 @@
 {
-  "name": "pi-feishu",
+  "name": "pi-feishu-channel",
   "version": "1.1.5",
-  "description": "Pi extension: remote control Pi via Feishu (飞书) Bot API — WebSocket chat bridge using official Lark SDK",
+  "description": "Pi extension: Feishu/Lark chat channel with rich message context for better AI replies",
   "type": "module",
   "main": "src/index.ts",
   "license": "MIT",

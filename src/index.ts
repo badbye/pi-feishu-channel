@@ -151,7 +151,6 @@ interface ChatState {
   userMsgId: string;
   // ── 工具进度追踪 ──
   progressMsgId: string | null;
-  progressCreating: boolean;
   toolEntries: Array<{ name: string; status: "running" | "done" | "error" }>;
 }
 
@@ -336,16 +335,6 @@ export default function (pi: ExtensionAPI) {
         }
       }
 
-      // 初始化聊天状态（用于工具进度卡片）
-      chatStates.set(chatKey, {
-        chatId,
-        chatKey,
-        userMsgId: msgId,
-        progressMsgId: null,
-        progressCreating: false,
-        toolEntries: [],
-      });
-
       if (!client) {
         console.warn("[Feishu] processMessage: client is null, skipping");
         return;
@@ -353,11 +342,24 @@ export default function (pi: ExtensionAPI) {
 
       await client.startTyping(chatId, msgId);
 
+      // Pre-create progress card so it exists before any tools execute
+      const initCard = FeishuClient.buildStreamingCard("", "In Progress");
+      const initCardId = await client.sendCard(chatId, initCard, msgId);
+
+      // Initialize chat state with pre-created card ID
+      chatStates.set(chatKey, {
+        chatId,
+        chatKey,
+        userMsgId: msgId,
+        progressMsgId: initCardId,
+        toolEntries: [],
+      });
+
       const meta: FeishuSessionMeta = { chatId, chatKey, chatType, threadId, senderOpenId };
       const fullContent = text + (resourceDescription ? "\n" + resourceDescription : "");
 
-      // ConversationManager.prompt() 内部用 Promise 链排队，
-      // 同 chatKey 的消息自动串行，await 等待完整处理结束
+      // ConversationManager.prompt() internally uses Promise-chain queue;
+      // same chatKey messages are serialized automatically, await full processing
       await conversationManager.prompt(chatKey, fullContent, meta, async (reply) => {
         // session.prompt() 完成后，提取 assistant 回复
         if (!client) return;
@@ -365,14 +367,20 @@ export default function (pi: ExtensionAPI) {
         const state = chatStates.get(chatKey);
 
         if (state?.progressMsgId) {
-          // 有进度卡片 → 更新为最终结果（不再发新消息）
+          // Update progress card with final result
           const finalCard = FeishuClient.buildFinalCard(processed);
           await client.updateCard(state.progressMsgId, finalCard).catch(() => {});
         } else {
-          // 没有进度卡片 → 退化为普通消息
-          const chunks = chunkText(processed, MAX_TEXT_CHUNK);
-          for (const chunk of chunks) {
-            await client.sendMessage(chatId, chunk, msgId);
+          // Card creation failed — send as new card if tools were used, else plain text
+          const hasTools = (state?.toolEntries?.length ?? 0) > 0;
+          if (hasTools) {
+            const finalCard = FeishuClient.buildFinalCard(processed);
+            await client.sendCard(chatId, finalCard, msgId).catch(() => {});
+          } else {
+            const chunks = chunkText(processed, MAX_TEXT_CHUNK);
+            for (const chunk of chunks) {
+              await client.sendMessage(chatId, chunk, msgId);
+            }
           }
         }
         flashStatus(`飞书: 📤 推送中 (${reply.length}字)`);
@@ -610,35 +618,15 @@ export default function (pi: ExtensionAPI) {
 
   function updateProgressCard(state: ChatState): void {
     if (!client) return;
+    if (!state.progressMsgId) return;  // card creation failed
 
     const content = buildProgressCardContent(state.toolEntries);
     const runningCount = state.toolEntries.filter((e) => e.status === "running").length;
-    const status = runningCount > 0 ? `执行中 (${runningCount})` : "工具调用";
+    const status = runningCount > 0 ? `In Progress (${runningCount})` : "Done";
     const card = FeishuClient.buildStreamingCard(content, status);
 
-    if (state.progressMsgId) {
-      client.updateCard(state.progressMsgId, card).catch(() => {
-        state.progressMsgId = null;
-        state.progressCreating = false;
-      });
-      return;
-    }
-
-    if (state.progressCreating) return;
-
-    state.progressCreating = true;
-    client.sendCard(state.chatId, card, state.userMsgId).then((cardMsgId) => {
-      state.progressCreating = false;
-      if (cardMsgId) {
-        state.progressMsgId = cardMsgId;
-        const latestContent = buildProgressCardContent(state.toolEntries);
-        const latestRunning = state.toolEntries.filter((e) => e.status === "running").length;
-        const latestStatus = latestRunning > 0 ? `执行中 (${latestRunning})` : "工具调用";
-        const latestCard = FeishuClient.buildStreamingCard(latestContent, latestStatus);
-        client?.updateCard(cardMsgId, latestCard).catch(() => {});
-      }
-    }).catch(() => {
-      state.progressCreating = false;
+    client.updateCard(state.progressMsgId, card).catch(() => {
+      state.progressMsgId = null;
     });
   }
 
