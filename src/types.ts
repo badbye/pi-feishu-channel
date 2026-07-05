@@ -16,6 +16,27 @@ export interface FeishuConfig {
   encryptKey?: string;
   /** 事件验证令牌（可选） */
   verificationToken?: string;
+  /**
+   * 群聊中仅当被 @ 时才回复。
+   * true  = 群聊中只有被 @ 才处理消息
+   * false = 群聊中所有消息都处理（默认）
+   */
+  groupMentionOnly?: boolean;
+  /**
+   * 附加到消息前面的飞书消息字段列表。
+   * 支持：message_id, chat_id, chat_type, sender_type, sender_open_id,
+   *       sender_name, message_type, content, create_time, root_id,
+   *       parent_id, thread_id, mentions
+   * 默认：["message_id", "message_type", "content", "root_id", "parent_id",
+   *       "thread_id", "create_time", "mentions", "sender_open_id", "sender_name"]
+   */
+  messageFields?: string[];
+  /**
+   * 数据文件目录路径。
+   * 统一存放 session-map.json、user-names.json 等持久化数据。
+   * 默认：项目主目录的 .pi/agent/feishu-data
+   */
+  feishuDataPath?: string;
 }
 
 /** 桥接服务状态 */
@@ -28,4 +49,7 @@ export interface FeishuSettingsSection {
   domain?: string;
   encryptKey?: string;
   verificationToken?: string;
+  groupMentionOnly?: boolean;
+  messageFields?: string[];
+  feishuDataPath?: string;
 }

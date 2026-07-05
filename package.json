@@ -1,7 +1,7 @@
 {
-  "name": "pi-feishu",
+  "name": "pi-feishu-channel",
   "version": "1.1.5",
-  "description": "Pi extension: remote control Pi via Feishu (飞书) Bot API — WebSocket chat bridge using official Lark SDK",
+  "description": "Pi extension: Feishu/Lark chat channel with rich message context for better AI replies",
   "type": "module",
   "main": "src/index.ts",
   "license": "MIT",
@@ -35,7 +35,9 @@
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "prepublishOnly": "npm run typecheck"
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "prepublishOnly": "npm run typecheck && npm test"
   },
   "dependencies": {
     "@larksuiteoapi/node-sdk": "^1.64.0"
@@ -50,6 +52,7 @@
   },
   "devDependencies": {
     "@earendil-works/pi-coding-agent": "^0.74.2",
-    "typescript": "^5.5.0"
+    "typescript": "^5.5.0",
+    "vitest": "^4.1.9"
   }
 }

@@ -11,12 +11,13 @@
 import * as Lark from "@larksuiteoapi/node-sdk";
 import { writeFileSync, mkdirSync, existsSync } from "node:fs";
 import { join } from "node:path";
-import { tmpdir } from "node:os";
+import { tmpdir, homedir } from "node:os";
 import type { FeishuConfig, BridgeStatus } from "./types.js";
+import { UserNameCache } from "./user-name-cache.js";
 
 // ─── 日志 ─────────────────────────────────────────────
 
-const DEBUG = false;
+const DEBUG = true;
 function _log(...args: unknown[]): void {
   if (DEBUG) console.log("[FeishuClient]", ...args);
 }
@@ -97,8 +98,12 @@ export class FeishuClient {
 
   // Bot 身份（连接后探测）
   private botOpenId: string = "";
+  private botOpenIdProbed: boolean = false;
 
-  // 回调 — 扩展为包含资源列表
+  // 用户名缓存
+  private userNameCache: UserNameCache;
+
+  // 回调
   private onMessageCallback:
     | ((
         chatId: string,
@@ -106,6 +111,8 @@ export class FeishuClient {
         text: string,
         chatType: "p2p" | "group",
         resources: InboundResource[],
+        senderOpenId: string,
+        threadId: string | undefined,
       ) => void)
     | null = null;
   private onStatusChangeCallback: ((status: BridgeStatus) => void) | null = null;
@@ -127,6 +134,13 @@ export class FeishuClient {
     if (!existsSync(MEDIA_TEMP_DIR)) {
       mkdirSync(MEDIA_TEMP_DIR, { recursive: true });
     }
+
+    // 初始化用户名缓存（默认存到 feishu-data 目录下）
+    const cachePath = config.feishuDataPath
+      ? join(config.feishuDataPath, "user-names.json")
+      : join(process.cwd(), ".pi", "agent", "feishu-data", "user-names.json");
+    this.userNameCache = new UserNameCache(cachePath);
+    this.userNameCache.load();
   }
 
   // ─── 公开 API ───────────────────────────────────────
@@ -151,7 +165,11 @@ export class FeishuClient {
 
       dispatcher.register({
         "im.message.receive_v1": (data: any) => {
-          this.handleInboundMessage(data);
+          try {
+            this.handleInboundMessage(data);
+          } catch (err) {
+            _warn("Unhandled error in message handler:", err);
+          }
         },
         "im.message.message_read_v1": async () => {},
         "im.message.reaction.created_v1": async () => {},
@@ -194,6 +212,9 @@ export class FeishuClient {
           this.setStatus("error");
         },
       });
+
+      // 连接成功后探测 Bot 身份
+      await this.probeBotOpenId();
 
       this.patchCardEvents();
       this.startDedupSweep();
@@ -483,6 +504,8 @@ export class FeishuClient {
       text: string,
       chatType: "p2p" | "group",
       resources: InboundResource[],
+      senderOpenId: string,
+      threadId: string | undefined,
     ) => void,
   ): void {
     this.onMessageCallback = cb;
@@ -501,9 +524,12 @@ export class FeishuClient {
 
   /** 处理入站消息事件 */
   private handleInboundMessage(data: FeishuMessageEvent): void {
+    // 同步解析消息，调用回调
+    // 回调是 async 的，但我们不 await 它 —— 事件不阻塞
+    let msg, sender, chatType, chatId, messageId, text, resources, finalText, senderOpenId, threadId;
     try {
-      const msg = data.message;
-      const sender = data.sender;
+      msg = data.message;
+      sender = data.sender;
 
       if (msg.create_time && this.isMessageExpired(msg.create_time)) return;
       if (!this.tryRecordDedup(msg.message_id)) return;
@@ -511,23 +537,56 @@ export class FeishuClient {
       const senderType = sender.sender_type;
       if (senderType === "bot" || senderType === "app") return;
 
-      const chatId = msg.chat_id;
-      const chatType = msg.chat_type;
-      const messageId = msg.message_id;
+      chatId = msg.chat_id;
+      chatType = msg.chat_type;
+      messageId = msg.message_id;
+
+      // ── groupMentionOnly 检查 ──
+      if (chatType === "group" && this.config.groupMentionOnly) {
+        if (!this.isMentioned(msg.mentions)) {
+          _log(`Ignored (not mentioned): ${messageId}`);
+          return;
+        }
+      }
 
       // 解析消息内容和资源
-      const { text, resources } = this.parseContentWithResources(msg.content, msg.message_type, msg.mentions);
+      const parsed = this.parseContentWithResources(msg.content, msg.message_type, msg.mentions);
+      text = parsed.text || "";
+      resources = parsed.resources;
 
       if (!text && resources.length === 0) return;
 
+      // 异步查询用户名（不阻塞主流程）
+      senderOpenId = sender.sender_id?.open_id || "";
+      if (senderOpenId) {
+        this.userNameCache.resolve(senderOpenId, this.client).catch(() => {});
+      }
+
+      // 构建消息上下文（messageFields 元数据）
+      const context = this.buildMessageContext(data, text, chatType);
+      finalText = context ? context + "\n\n" + text : text;
+      threadId = msg.thread_id;
+
       _log(
         `Inbound: chatId=${chatId}, type=${chatType}, msgId=${messageId}, ` +
-        `text=${(text ?? "").substring(0, 50)}..., resources=${resources.length}`,
+        `text=${text.substring(0, 50)}..., resources=${resources.length}` +
+        (context ? `, context=${context.length}chars` : ""),
       );
-
-      this.onMessageCallback?.(chatId, messageId, text ?? "", chatType, resources);
     } catch (err) {
       _warn("Error handling inbound message:", err);
+      return;
+    }
+
+    // 异步调用回调，catch 可能的 reject
+    try {
+      const result = this.onMessageCallback?.(chatId, messageId, finalText, chatType, resources, senderOpenId, threadId);
+      if (result && typeof (result as any).then === "function") {
+        (result as Promise<any>).catch((err: any) => {
+          _warn("Error in message callback:", err);
+        });
+      }
+    } catch (err) {
+      _warn("Error invoking message callback:", err);
     }
   }
 
@@ -655,6 +714,219 @@ export class FeishuClient {
       }
     }
     return result;
+  }
+
+  /**
+   * 探测 Bot 自己的 open_id，用于 mention 判断和 mention 占位符移除。
+   * 通过调用飞书 bot/v3/info API 获取。
+   * 连接成功后只探测一次，失败时会打印提示但不会中断连接。
+   */
+  private async probeBotOpenId(): Promise<void> {
+    if (this.botOpenIdProbed) return;
+    try {
+      const res = await this.client.request({
+        url: "/open-apis/bot/v3/info",
+        method: "GET",
+      });
+      // 响应结构：{ code, data: { activate_status, app_name, open_id, ... } }
+      const openId = (res as any)?.bot?.open_id || (res as any)?.data?.open_id || (res as any)?.open_id;
+      if (openId) {
+        this.botOpenId = openId;
+        this.botOpenIdProbed = true;
+        _log(`Bot open_id probed: ${openId}`);
+      } else {
+        _warn("probeBotOpenId: response missing open_id, groupMentionOnly may not work correctly");
+      }
+    } catch (err) {
+      _warn("⚠️ Failed to probe bot identity (bot/v3/info request failed), groupMentionOnly may not work correctly.");
+      _warn("  When `groupMentionOnly: true`, all group messages will be processed (no bot identity to match @ mentions).");
+      _warn("  Detail: " + (err instanceof Error ? err.message : String(err)));
+    }
+  }
+
+  /**
+   * 检查消息的 mentions 中是否包含 Bot 自己。
+   * 如果 botOpenId 尚未探测到，则返回 true（通过所有 mention 检查）。
+   */
+  private isMentioned(mentions?: FeishuMessageEvent["message"]["mentions"]): boolean {
+    const list = mentions ?? [];
+    if (!list.length) return false;
+    if (!this.botOpenId) return true;  // botOpenId 未知时放行
+    return list.some((m) => m.id.open_id === this.botOpenId || m.id.union_id === this.botOpenId);
+  }
+
+  // ─── 消息字段上下文 ───────────────────────────────────
+
+  /** 字段中文标签 */
+  private static readonly FIELD_LABELS: Record<string, string> = {
+    message_id: "消息 ID",
+    chat_id: "聊天 ID",
+    chat_type: "聊天类型",
+    sender_type: "发送者类型",
+    sender_open_id: "发送者 open_id",
+    sender_name: "发送者名称",
+    message_type: "消息类型",
+    content: "消息体",
+    create_time: "发送时间",
+    root_id: "话题根消息 ID",
+    parent_id: "回复的父消息 ID",
+    thread_id: "话题 ID",
+    mentions: "@ 提及",
+  };
+
+  /**
+   * 根据 messageFields 配置构建消息上下文文本。
+   * 空值字段会被裁剪掉。
+   */
+  private buildMessageContext(
+    data: FeishuMessageEvent,
+    text: string,
+    chatType: "p2p" | "group",
+  ): string {
+    const fields = this.config.messageFields;
+    if (!fields || fields.length === 0) return "";
+
+    const msg = data.message;
+    const sender = data.sender;
+    const senderOpenId = sender.sender_id?.open_id || "";
+
+    // 获取字段值（返回 undefined 表示空，会被裁剪）
+    const getValue = (field: string): string | undefined => {
+      switch (field) {
+        case "message_id":    return msg.message_id || undefined;
+        case "chat_id":       return msg.chat_id || undefined;
+        case "chat_type":     return chatType;
+        case "sender_type":   return sender.sender_type || undefined;
+        case "sender_open_id": return senderOpenId || undefined;
+        case "sender_name":   return senderOpenId ? this.userNameCache.get(senderOpenId) || undefined : undefined;
+        case "message_type":  return msg.message_type || undefined;
+        case "content":       return text || undefined;
+        case "create_time":   return msg.create_time ? new Date(parseInt(msg.create_time, 10)).toISOString() : undefined;
+        case "root_id":       return msg.root_id || undefined;
+        case "parent_id":     return msg.parent_id || undefined;
+        case "thread_id":     return msg.thread_id || undefined;
+        case "mentions": {
+          const list = msg.mentions;
+          if (!list || list.length === 0) return undefined;
+          return list.map((m) => m.name || m.id.open_id || "").filter(Boolean).join(", ");
+        }
+        default:              return undefined;
+      }
+    };
+
+    // 格式化 mentions 的标签
+    const getLabel = (field: string): string => {
+      return FeishuClient.FIELD_LABELS[field] ?? field;
+    };
+
+    const lines: string[] = [];
+    for (const field of fields) {
+      const value = getValue(field);
+      if (value !== undefined && value !== "") {
+        lines.push(`- ${getLabel(field)}：${value}`);
+      }
+    }
+
+    if (lines.length === 0) return "";
+    return `消息元数据：\n${lines.join("\n")}`;
+  }
+
+  /** 获取用户名缓存（供外部使用） */
+  getUserNameCache(): UserNameCache {
+    return this.userNameCache;
+  }
+
+  // ─── 飞书 API 工具方法 ────────────────────────────────
+
+  /**
+   * 获取指定消息的完整内容。
+   * GET /open-apis/im/v1/messages/:message_id
+   */
+  async getMessage(messageId: string): Promise<any> {
+    const res = await this.client.request({
+      url: `/open-apis/im/v1/messages/${messageId}`,
+      method: "GET",
+    });
+    return res?.data || res;
+  }
+
+  /**
+   * 获取聊天历史消息。
+   * GET /open-apis/im/v1/messages
+   * @param chatId 聊天 ID（container_id）
+   * @param options 可选参数
+   */
+  async getChatHistory(
+    chatId: string,
+    options?: {
+      anchorId?: string;
+      direction?: "before" | "after";
+      pageSize?: number;
+      pageToken?: string;
+    },
+  ): Promise<{ items: any[]; hasMore: boolean; pageToken?: string }> {
+    const params: Record<string, string> = {
+      container_id_type: "chat",
+      container_id: chatId,
+      page_size: String(options?.pageSize ?? 20),
+      sort_type: "ByCreateTimeDesc",
+    };
+    if (options?.anchorId) {
+      params.page_token = options.anchorId;
+    }
+    if (options?.direction) {
+      params.sort_type = options.direction === "after" ? "ByCreateTimeAsc" : "ByCreateTimeDesc";
+    }
+    if (options?.pageToken) {
+      params.page_token = options.pageToken;
+    }
+    const res = await this.client.request({
+      url: "/open-apis/im/v1/messages",
+      method: "GET",
+      params,
+    });
+    const data = res?.data || res || {};
+    return {
+      items: data.items || [],
+      hasMore: data.has_more || false,
+      pageToken: data.page_token,
+    };
+  }
+
+  /**
+   * 获取聊天详细信息。
+   * GET /open-apis/im/v1/chats/:chat_id
+   */
+  async getChatInfo(chatId: string): Promise<any> {
+    const res = await this.client.request({
+      url: `/open-apis/im/v1/chats/${chatId}`,
+      method: "GET",
+    });
+    return res?.data || res;
+  }
+
+  /**
+   * 获取获取指定消息的回复列表。
+   * GET /open-apis/im/v1/messages/:message_id/reply
+   */
+  async getMessageReplies(messageId: string, options?: { pageSize?: number; pageToken?: string }): Promise<{ items: any[]; hasMore: boolean; pageToken?: string }> {
+    const params: Record<string, string> = {
+      page_size: String(options?.pageSize ?? 20),
+    };
+    if (options?.pageToken) {
+      params.page_token = options.pageToken;
+    }
+    const res = await this.client.request({
+      url: `/open-apis/im/v1/messages/${messageId}/reply`,
+      method: "GET",
+      params,
+    });
+    const data = res?.data || res || {};
+    return {
+      items: data.items || [],
+      hasMore: data.has_more || false,
+      pageToken: data.page_token,
+    };
   }
 
   // ─── 交互卡片构建 ──────────────────────────────────────
