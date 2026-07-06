@@ -618,10 +618,13 @@ export class FeishuClient {
 
       case "post": {
         const parts: string[] = [];
+        // Support both old format (zh_cn/en_us/ja_jp wrapper) and new format (top-level content)
         const locale = parsed?.zh_cn ?? parsed?.en_us ?? parsed?.ja_jp;
-        if (locale?.title) parts.push(locale.title);
-        if (Array.isArray(locale?.content)) {
-          for (const row of locale.content) {
+        const contentRows = locale?.content ?? parsed?.content_v2 ?? parsed?.content;
+        const title = locale?.title || parsed?.title || "";
+        if (title) parts.push(title);
+        if (Array.isArray(contentRows)) {
+          for (const row of contentRows) {
             if (Array.isArray(row)) {
               for (const elem of row) {
                 if (elem?.tag === "text" && elem.text) parts.push(elem.text);
