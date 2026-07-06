@@ -859,8 +859,6 @@ export class FeishuClient {
   async getChatHistory(
     chatId: string,
     options?: {
-      anchorId?: string;
-      direction?: "before" | "after";
       pageSize?: number;
       pageToken?: string;
     },
@@ -871,12 +869,6 @@ export class FeishuClient {
       page_size: String(options?.pageSize ?? 20),
       sort_type: "ByCreateTimeDesc",
     };
-    if (options?.anchorId) {
-      params.page_token = options.anchorId;
-    }
-    if (options?.direction) {
-      params.sort_type = options.direction === "after" ? "ByCreateTimeAsc" : "ByCreateTimeDesc";
-    }
     if (options?.pageToken) {
       params.page_token = options.pageToken;
     }

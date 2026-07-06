@@ -966,9 +966,7 @@ export default function (pi: ExtensionAPI) {
     }
 
     do {
-      const page = await client!.getChatHistory(chatId, {
-        anchorId: pageToken ? undefined : rootId,
-        direction: "after",
+      const page = await client!.getMessageReplies(rootId, {
         pageSize: 50,
         pageToken,
       });
@@ -1058,19 +1056,13 @@ export default function (pi: ExtensionAPI) {
     type: "object" as const,
     properties: {
       chat_id: { type: "string" as const, description: "飞书聊天 ID (chat_id)" },
-      anchor_id: { type: "string" as const, description: "锚点消息 ID（可选），以此消息为基准查询前后消息" },
-      direction: {
-        type: "string" as const,
-        enum: ["before", "after"] as string[],
-        description: "查询方向：'before'=获取锚点之前的消息（历史），'after'=获取锚点之后的消息（新消息），默认 'before'",
-      },
       page_size: {
         type: "number" as const,
         description: "每页条数（1-100），默认 20",
       },
       page_token: {
         type: "string" as const,
-        description: "分页令牌（可选），用于翻页",
+        description: "分页令牌（可选），用于翻页。首次调用不传，后续用返回的 page_token",
       },
     },
     required: ["chat_id"],
@@ -1080,11 +1072,8 @@ export default function (pi: ExtensionAPI) {
     name: "get_feishu_chat_history",
     label: "获取飞书聊天历史",
     description: [
-      "获取飞书聊天的历史消息。支持分页和按锚点消息查询前后消息。",
-      "使用场景：",
-      "(1) direction='before' + anchor_id=当前消息：查看此消息之前的讨论背景",
-      "(2) direction='after' + anchor_id=当前消息：检查此消息之后有没有新消息（判断是否修改已有回复）",
-      "(3) 不传 anchor_id：获取最近的消息",
+      "获取飞书聊天的最近历史消息（按时间倒序）。",
+      "支持分页：首次调用不传 page_token，后续用返回的 page_token 翻页。",
       "返回 has_more 和 page_token 支持翻页。",
     ].join("\n"),
     parameters: GetFeishuChatHistoryParams,
@@ -1100,14 +1089,9 @@ export default function (pi: ExtensionAPI) {
       }
       try {
         const chatIdForHistory: string = (params.chat_id as any) || "";
-        const rawDirection: string = (params.direction as any) || "before";
-        const direction: "before" | "after" = (rawDirection === "after") ? "after" : "before";
-        const anchorId: string | undefined = params.anchor_id as any;
         const pageToken: string | undefined = params.page_token as any;
         const pageSize: number = (params.page_size as any) || 20;
         const result = await client.getChatHistory(chatIdForHistory, {
-          anchorId,
-          direction,
           pageSize: Math.min(Math.max(pageSize, 1), 100),
           pageToken,
         });
