@@ -849,6 +849,7 @@ export class FeishuClient {
     const res = await this.client.request({
       url: `/open-apis/im/v1/messages/${messageId}`,
       method: "GET",
+      params: { card_msg_content_type: "user_card_content" },
     });
     return res?.data || res;
   }
@@ -871,6 +872,7 @@ export class FeishuClient {
       container_id: chatId,
       page_size: String(options?.pageSize ?? 20),
       sort_type: "ByCreateTimeDesc",
+      card_msg_content_type: "user_card_content",
     };
     if (options?.pageToken) {
       params.page_token = options.pageToken;
